@@ -1,6 +1,9 @@
-// import React, { useState, useEffect } from "react";
-import { useState, useEffect } from "react";
+import { useMemo } from "react";
 import { useTransactions } from "../context/TransactionContext.js";
+import {
+  calculateSixMonthSeries,
+  convertTotalsWithRate,
+} from "../utils/financial.js";
 import {
   PieChart,
   Pie,
@@ -23,114 +26,17 @@ interface MonthlyData {
 }
 
 export function Analytics() {
-  const { transactions, currency, convertAmount } = useTransactions();
-  const [convertedTotals, setConvertedTotals] = useState({
-    income: 0,
-    expenses: 0,
-    savings: 0,
-  });
-  const [lineData, setLineData] = useState<MonthlyData[]>([]);
+  const { transactions, totals, currency, exchangeRate } = useTransactions();
 
-  useEffect(() => {
-    const calculateMonthlyTotals = async () => {
-      const totals = { income: 0, expenses: 0, savings: 0 };
+  const convertedTotals = useMemo(
+    () => convertTotalsWithRate(totals, exchangeRate),
+    [totals, exchangeRate]
+  );
 
-      for (const transaction of transactions) {
-        try {
-          const amount = await convertAmount(
-            Number(transaction.amount) || 0,
-            "NGN",
-            currency
-          );
-
-          if (isNaN(amount)) {
-            console.error("Invalid amount:", transaction.amount);
-            continue;
-          }
-
-          switch (transaction.type) {
-            case "income":
-              totals.income += amount;
-              break;
-            case "expense":
-              totals.expenses += amount;
-              break;
-            case "savings":
-              totals.savings += amount;
-              break;
-          }
-        } catch (error) {
-          console.error("Error processing transaction:", error);
-        }
-      }
-
-      setConvertedTotals(totals);
-    };
-
-    calculateMonthlyTotals();
-  }, [transactions, currency, convertAmount]);
-
-  useEffect(() => {
-    const calculateLineData = async () => {
-      const months: MonthlyData[] = [];
-
-      for (let i = 5; i >= 0; i--) {
-        const date = new Date();
-        date.setMonth(date.getMonth() - i);
-        const monthName = date.toLocaleString("default", { month: "short" });
-
-        const monthTransactions = transactions.filter((transaction) => {
-          const transactionDate = new Date(transaction.date);
-          return (
-            transactionDate.getMonth() === date.getMonth() &&
-            transactionDate.getFullYear() === date.getFullYear()
-          );
-        });
-
-        const totals = { income: 0, expenses: 0, savings: 0 };
-
-        for (const transaction of monthTransactions) {
-          try {
-            const amount = await convertAmount(
-              Number(transaction.amount) || 0,
-              "NGN", // Assuming all transactions are in NGN
-              currency
-            );
-
-            if (isNaN(amount)) {
-              console.error("Invalid amount:", transaction.amount);
-              continue;
-            }
-
-            switch (transaction.type) {
-              case "income":
-                totals.income += amount;
-                break;
-              case "expense":
-                totals.expenses += amount;
-                break;
-              case "savings":
-                totals.savings += amount;
-                break;
-            }
-          } catch (error) {
-            console.error("Error processing transaction:", error);
-          }
-        }
-
-        months.push({
-          month: monthName,
-          income: isNaN(totals.income) ? 0 : totals.income,
-          expenses: isNaN(totals.expenses) ? 0 : totals.expenses,
-          savings: isNaN(totals.savings) ? 0 : totals.savings,
-        });
-      }
-
-      setLineData(months);
-    };
-
-    calculateLineData();
-  }, [transactions, currency, convertAmount]);
+  const lineData = useMemo<MonthlyData[]>(
+    () => calculateSixMonthSeries(transactions, new Date(), exchangeRate),
+    [transactions, exchangeRate]
+  );
 
   const formatCurrency = (value: number) => {
     if (isNaN(value)) return "0.00";

@@ -20,9 +20,21 @@ interface MockTransaction {
   id: number;
   user_id: number;
   type: string;
+  category: string;
   amount: number;
   date: string;
   description: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface MockMonthlyBudget {
+  id: number;
+  user_id: number;
+  month_key: string;
+  category: string;
+  planned_amount: number;
+  currency: string;
   created_at: string;
   updated_at: string;
 }
@@ -67,13 +79,40 @@ const mockStore = {
   transactions: [] as MockTransaction[],
   notifications: [] as MockNotification[],
   userLimits: [] as MockUserLimit[],
+  monthlyCategoryBudgets: [] as MockMonthlyBudget[],
   seq: {
     users: 2,
     transactions: 1,
     notifications: 1,
     userLimits: 1,
+    monthlyCategoryBudgets: 1,
   },
 };
+
+export function resetMockStoreForTesting(): void {
+  mockStore.users = [
+    {
+      id: 1,
+      name: "Admin",
+      email: "victortobi2000@gmail.com",
+      password: adminPasswordHash,
+      active: true,
+      created_at: nowIso(),
+      updated_at: nowIso(),
+    },
+  ];
+  mockStore.transactions = [];
+  mockStore.notifications = [];
+  mockStore.userLimits = [];
+  mockStore.monthlyCategoryBudgets = [];
+  mockStore.seq = {
+    users: 2,
+    transactions: 1,
+    notifications: 1,
+    userLimits: 1,
+    monthlyCategoryBudgets: 1,
+  };
+}
 
 function runMockQuery(sql: string, params: any[] = []): { rows: any[]; rowCount: number } {
   const q = sql.replace(/\s+/g, " ").trim();
@@ -167,16 +206,21 @@ function runMockQuery(sql: string, params: any[] = []): { rows: any[]; rowCount:
     const userId = Number(params[0]);
     const rows = mockStore.transactions
       .filter((t) => t.user_id === userId)
-      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+      .map((t) => ({ ...t, category: t.category || "Uncategorized" }));
     return { rows, rowCount: rows.length };
   }
 
   if (upper.startsWith("INSERT INTO TRANSACTIONS")) {
-    const [user_id, type, amount, date, description] = params;
+    const [user_id, type, amount, date, description, category] = params;
     const tx: MockTransaction = {
       id: mockStore.seq.transactions++,
       user_id: Number(user_id),
       type: String(type),
+      category:
+        typeof category === "string" && category.trim().length > 0
+          ? category.trim()
+          : "Uncategorized",
       amount: Number(amount),
       date: date ? String(date) : nowIso(),
       description: String(description ?? ""),
@@ -189,11 +233,28 @@ function runMockQuery(sql: string, params: any[] = []): { rows: any[]; rowCount:
 
   if (upper.includes("SELECT * FROM TRANSACTIONS WHERE ID = $1")) {
     const id = Number(params[0]);
-    const rows = mockStore.transactions.filter((t) => t.id === id);
+    const rows = mockStore.transactions
+      .filter((t) => t.id === id)
+      .map((t) => ({ ...t, category: t.category || "Uncategorized" }));
     return { rows, rowCount: rows.length };
   }
 
   if (upper.startsWith("UPDATE TRANSACTIONS SET")) {
+    if (upper.includes("CATEGORY = $5")) {
+      const [type, amount, date, description, category, id] = params;
+      const tx = mockStore.transactions.find((t) => t.id === Number(id));
+      if (!tx) return { rows: [], rowCount: 0 };
+      tx.type = String(type);
+      tx.amount = Number(amount);
+      tx.date = date ? String(date) : tx.date;
+      tx.description = String(description ?? "");
+      tx.category =
+        typeof category === "string" && category.trim().length > 0
+          ? category.trim()
+          : tx.category || "Uncategorized";
+      tx.updated_at = nowIso();
+      return { rows: [tx], rowCount: 1 };
+    }
     const [type, amount, date, description, id] = params;
     const tx = mockStore.transactions.find((t) => t.id === Number(id));
     if (!tx) return { rows: [], rowCount: 0 };
@@ -241,6 +302,12 @@ function runMockQuery(sql: string, params: any[] = []): { rows: any[]; rowCount:
     const rows = mockStore.notifications
       .filter((n) => n.user_id === userId)
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+    return { rows, rowCount: rows.length };
+  }
+
+  if (upper.includes("SELECT * FROM NOTIFICATIONS WHERE ID = $1")) {
+    const id = Number(params[0]);
+    const rows = mockStore.notifications.filter((n) => n.id === id);
     return { rows, rowCount: rows.length };
   }
 
@@ -307,6 +374,118 @@ function runMockQuery(sql: string, params: any[] = []): { rows: any[]; rowCount:
     const before = mockStore.userLimits.length;
     mockStore.userLimits = mockStore.userLimits.filter((l) => l.user_id !== userId);
     return { rows: [], rowCount: before - mockStore.userLimits.length };
+  }
+
+  // MONTHLY CATEGORY BUDGETS
+  if (
+    upper.includes("FROM MONTHLY_CATEGORY_BUDGETS") &&
+    upper.includes("LOWER(CATEGORY) = LOWER($3)")
+  ) {
+    const userId = Number(params[0]);
+    const monthKey = String(params[1]);
+    const category = String(params[2]).toLowerCase();
+    const rows = mockStore.monthlyCategoryBudgets.filter(
+      (b) =>
+        b.user_id === userId &&
+        b.month_key === monthKey &&
+        b.category.toLowerCase() === category
+    );
+    return { rows, rowCount: rows.length };
+  }
+
+  if (
+    upper.includes("FROM MONTHLY_CATEGORY_BUDGETS") &&
+    upper.includes("WHERE USER_ID = $1 AND MONTH_KEY = $2")
+  ) {
+    const userId = Number(params[0]);
+    const monthKey = String(params[1]);
+    const rows = mockStore.monthlyCategoryBudgets
+      .filter((b) => b.user_id === userId && b.month_key === monthKey)
+      .sort((a, b) => a.category.localeCompare(b.category));
+    return { rows, rowCount: rows.length };
+  }
+
+  if (upper.startsWith("INSERT INTO MONTHLY_CATEGORY_BUDGETS")) {
+    const [user_id, month_key, category, planned_amount, currency] = params;
+    const uid = Number(user_id);
+    const month = String(month_key);
+    const cat = String(category);
+    const amount = Number(planned_amount);
+    const curr = String(currency || "NGN");
+
+    if (!Number.isFinite(amount) || amount < 0) {
+      const err: any = new Error("new row violates check constraint");
+      err.code = "23514";
+      throw err;
+    }
+
+    const duplicate = mockStore.monthlyCategoryBudgets.find(
+      (b) =>
+        b.user_id === uid &&
+        b.month_key === month &&
+        b.category.toLowerCase() === cat.toLowerCase()
+    );
+    if (duplicate) {
+      const err: any = new Error(
+        'duplicate key value violates unique constraint "monthly_category_budgets_user_id_month_key_category_key"'
+      );
+      err.code = "23505";
+      throw err;
+    }
+
+    const created: MockMonthlyBudget = {
+      id: mockStore.seq.monthlyCategoryBudgets++,
+      user_id: uid,
+      month_key: month,
+      category: cat,
+      planned_amount: Math.round(amount * 100) / 100,
+      currency: curr,
+      created_at: nowIso(),
+      updated_at: nowIso(),
+    };
+    mockStore.monthlyCategoryBudgets.push(created);
+    return { rows: [created], rowCount: 1 };
+  }
+
+  if (upper.startsWith("UPDATE MONTHLY_CATEGORY_BUDGETS SET")) {
+    // Expect WHERE id = $N AND user_id = $M at the end of params
+    const budgetId = Number(params[params.length - 2]);
+    const userId = Number(params[params.length - 1]);
+    const budget = mockStore.monthlyCategoryBudgets.find(
+      (b) => b.id === budgetId && b.user_id === userId
+    );
+    if (!budget) {
+      return { rows: [], rowCount: 0 };
+    }
+
+    let paramIdx = 0;
+    if (upper.includes("PLANNED_AMOUNT = $")) {
+      const nextAmount = Number(params[paramIdx++]);
+      if (!Number.isFinite(nextAmount) || nextAmount < 0) {
+        const err: any = new Error("new row violates check constraint");
+        err.code = "23514";
+        throw err;
+      }
+      budget.planned_amount = Math.round(nextAmount * 100) / 100;
+    }
+    if (upper.includes("CURRENCY = $")) {
+      budget.currency = String(params[paramIdx++]);
+    }
+    budget.updated_at = nowIso();
+    return { rows: [budget], rowCount: 1 };
+  }
+
+  if (
+    upper.startsWith("DELETE FROM MONTHLY_CATEGORY_BUDGETS WHERE ID = $1 AND USER_ID = $2")
+  ) {
+    const budgetId = Number(params[0]);
+    const userId = Number(params[1]);
+    const idx = mockStore.monthlyCategoryBudgets.findIndex(
+      (b) => b.id === budgetId && b.user_id === userId
+    );
+    if (idx === -1) return { rows: [], rowCount: 0 };
+    const [removed] = mockStore.monthlyCategoryBudgets.splice(idx, 1);
+    return { rows: [{ id: removed.id }], rowCount: 1 };
   }
 
   return { rows: [], rowCount: 0 };

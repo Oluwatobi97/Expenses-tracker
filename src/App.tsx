@@ -12,6 +12,7 @@ import AdminLogin from "./components/AdminLogin";
 import { Dashboard } from "./components/Dashboard";
 import { Analytics } from "./components/Analytics";
 import { Transactions } from "./components/Transactions";
+import { MonthlySpendingPlan } from "./components/MonthlySpendingPlan";
 import Settings from "./components/Settings";
 
 import LandingPage from "./components/LandingPage";
@@ -68,6 +69,14 @@ function AppContent() {
             element={
               <PrivateRoute>
                 <Transactions />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/budgets"
+            element={
+              <PrivateRoute>
+                <MonthlySpendingPlan />
               </PrivateRoute>
             }
           />

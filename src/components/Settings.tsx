@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import { useAuth } from "../context/AuthContext";
 import { UserLimit, CreateUserLimitRequest } from "../types/index.js";
 import { useTransactions } from "../context/TransactionContext";
+import { getAuthHeaders } from "../utils/authHeaders.js";
 
 export default function Settings() {
   const { user } = useAuth();
@@ -29,7 +30,9 @@ export default function Settings() {
     try {
       setLoading(true);
       setError(null);
-      const response = await fetch(`/api/user-limits/${user.id}`);
+      const response = await fetch(`/api/user-limits/${user.id}`, {
+        headers: getAuthHeaders(false),
+      });
       if (response.ok) {
         const data = await response.json();
         if (data) {
@@ -67,6 +70,10 @@ export default function Settings() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!user?.id) {
+      setError("User not authenticated");
+      return;
+    }
     setLoading(true);
     setError(null);
     setSuccess(null);
@@ -81,11 +88,9 @@ export default function Settings() {
         monthly_limit_enabled: formData.monthly_limit_enabled,
       };
 
-      const response = await fetch(`/api/user-limits/${user?.id}`, {
+      const response = await fetch(`/api/user-limits/${user.id}`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
+        headers: getAuthHeaders(true),
         body: JSON.stringify(limitData),
       });
 
@@ -94,7 +99,8 @@ export default function Settings() {
         setUserLimit(updatedLimit);
         setSuccess("Spending limits updated successfully!");
       } else {
-        setError("Failed to update spending limits");
+        const errorData = await response.json().catch(() => ({}));
+        setError(errorData.message || "Failed to update spending limits");
       }
     } catch (err) {
       setError("Failed to update spending limits");
@@ -104,6 +110,10 @@ export default function Settings() {
   };
 
   const handleDelete = async () => {
+    if (!user?.id) {
+      setError("User not authenticated");
+      return;
+    }
     if (!confirm("Are you sure you want to delete your spending limits?")) {
       return;
     }
@@ -113,8 +123,9 @@ export default function Settings() {
     setSuccess(null);
 
     try {
-      const response = await fetch(`/api/user-limits/${user?.id}`, {
+      const response = await fetch(`/api/user-limits/${user.id}`, {
         method: "DELETE",
+        headers: getAuthHeaders(false),
       });
 
       if (response.ok) {
@@ -150,6 +161,7 @@ export default function Settings() {
     try {
       const res = await fetch(`/api/transactions/user/${user.id}`, {
         method: "DELETE",
+        headers: getAuthHeaders(false),
       });
       if (!res.ok) throw new Error("Failed to clear transactions");
       setClearSuccess("All transactions cleared successfully!");

@@ -3,9 +3,11 @@ import { useTransactions } from "../context/TransactionContext.js";
 import TransactionForm from "./TransactionForm";
 import { Transaction } from "../types/index.js";
 import { differenceInHours } from "date-fns";
+import { convertWithRate } from "../utils/financial.js";
 
 export function Transactions() {
-  const { transactions, currency, deleteTransaction } = useTransactions();
+  const { transactions, currency, exchangeRate, deleteTransaction } =
+    useTransactions();
   const [filter, setFilter] = useState("all");
   const [editingTransaction, setEditingTransaction] =
     useState<Transaction | null>(null);
@@ -113,7 +115,9 @@ export function Transactions() {
                       {transaction.description}
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900 dark:text-gray-300">
-                      {formatCurrency(transaction.amount)}
+                      {formatCurrency(
+                        convertWithRate(Number(transaction.amount), exchangeRate)
+                      )}
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap text-sm">
                       <span

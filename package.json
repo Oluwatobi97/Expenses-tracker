@@ -13,7 +13,9 @@
     "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
     "preview": "vite preview",
     "init-db": "tsx src/config/init-db.ts",
-    "migrate": "cross-env NODE_ENV=development tsx src/db/migrate.ts"
+    "migrate": "cross-env NODE_ENV=development tsx src/db/migrate.ts",
+    "migrate:prod": "cross-env NODE_ENV=production node dist/db/migrate.js",
+    "test": "tsx --test src/tests/*.test.ts"
   },
   "dependencies": {
     "@types/bcryptjs": "2.4.6",

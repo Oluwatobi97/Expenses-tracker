@@ -5,7 +5,12 @@ export default {
   theme: {
     extend: {
       colors: {
-        // You can add custom colors here if needed
+        "cadence-bg": "#0b0f19",
+        "cadence-surface": "#111827",
+        "cadence-elevated": "#1f2937",
+        "cadence-border": "#374151",
+        "cadence-primary": "#06b6d4",
+        "cadence-accent": "#14b8a6",
       },
     },
   },

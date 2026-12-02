@@ -14,7 +14,7 @@
     "sourceMap": true,
     "jsx": "react-jsx"
   },
-  "include": ["src/server.ts", "src/config/**/*", "src/db/**/*", "src/models/**/*", "src/services/limitAlerts.ts", "src/types/**/*"],
+  "include": ["src/server.ts", "src/config/**/*", "src/db/**/*", "src/models/**/*", "src/services/limitAlerts.ts", "src/utils/financial.ts", "src/utils/validation.ts", "src/types/**/*"],
   "exclude": ["node_modules", "dist", "src/components/**/*", "src/context/**/*", "src/contexts/**/*", "src/services/api.ts", "src/App.tsx", "src/main.tsx"],
   "ts-node": {
     "esm": true,

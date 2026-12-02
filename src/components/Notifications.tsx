@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { useAuth } from "../context/AuthContext";
 import { Notification } from "../types/index.js";
 import { AlertTriangle, Info, MessageCircle, CheckCircle } from "lucide-react";
+import { getAuthHeaders } from "../utils/authHeaders.js";
 
 const Notifications: React.FC = () => {
   const { user } = useAuth();
@@ -16,9 +17,15 @@ const Notifications: React.FC = () => {
   }, [user?.id]);
 
   const fetchNotifications = async () => {
+    if (!user?.id) {
+      setLoading(false);
+      return;
+    }
     try {
       setLoading(true);
-      const response = await fetch(`/api/notifications/user/${user?.id}`);
+      const response = await fetch(`/api/notifications/user/${user.id}`, {
+        headers: getAuthHeaders(false),
+      });
       if (response.ok) {
         const data = await response.json();
         setNotifications(data);
@@ -38,9 +45,7 @@ const Notifications: React.FC = () => {
         `/api/notifications/${notificationId}/read`,
         {
           method: "PUT",
-          headers: {
-            "Content-Type": "application/json",
-          },
+          headers: getAuthHeaders(true),
         }
       );
 

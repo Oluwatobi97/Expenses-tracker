@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { useAuth } from "../context/AuthContext";
 import { Notification } from "../types/index.js";
+import { getAuthHeaders, getStoredToken } from "../utils/authHeaders.js";
 
 interface User {
   id: string;
@@ -32,10 +33,7 @@ const AdminDashboard: React.FC = () => {
       setLoading(true);
       setError(null);
 
-      const token =
-        user?.token || localStorage.getItem("user")
-          ? JSON.parse(localStorage.getItem("user") || "{}").token
-          : null;
+      const token = user?.token || getStoredToken();
 
       if (!token) {
         throw new Error("No authentication token found");
@@ -71,10 +69,7 @@ const AdminDashboard: React.FC = () => {
   // Toggle user block status
   const toggleBlock = async (userId: string, currentActive: boolean) => {
     try {
-      const token =
-        user?.token || localStorage.getItem("user")
-          ? JSON.parse(localStorage.getItem("user") || "{}").token
-          : null;
+      const token = user?.token || getStoredToken();
 
       if (!token) {
         throw new Error("No authentication token found");
@@ -121,7 +116,9 @@ const AdminDashboard: React.FC = () => {
     setNotifLoading(true);
     setNotifError(null);
     try {
-      const res = await fetch("/api/notifications");
+      const res = await fetch("/api/notifications", {
+        headers: getAuthHeaders(false),
+      });
       if (!res.ok) throw new Error("Failed to fetch notifications");
       setNotifications(await res.json());
     } catch (err) {
@@ -144,7 +141,7 @@ const AdminDashboard: React.FC = () => {
     try {
       const res = await fetch(`/api/notifications/${notifId}/reply`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(true),
         body: JSON.stringify({ reply: replyText }),
       });
       if (!res.ok) throw new Error("Failed to send reply");

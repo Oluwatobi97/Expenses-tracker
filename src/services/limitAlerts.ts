@@ -4,6 +4,12 @@ import {
   getUserNotifications,
 } from "../models/notification.js";
 import { Transaction } from "../types/index.js";
+import {
+  calculateDailyTotals,
+  calculateMonthlyTotals,
+  parseTransactionDateKey,
+  toLocalDateKey,
+} from "../utils/financial.js";
 
 export async function checkDailyLimit(
   user_id: number,
@@ -15,34 +21,28 @@ export async function checkDailyLimit(
     return;
   }
 
-  const today = new Date().toISOString().split("T")[0];
-  const todayExpenses = transactions
-    .filter((t) => {
-      if (!t.created_at) return false;
-      const transactionDate = new Date(t.created_at)
-        .toISOString()
-        .split("T")[0];
-      return transactionDate === today && t.type === "expense";
-    })
-    .reduce((sum, t) => sum + Number(t.amount), 0);
+  const now = new Date();
+  const today = toLocalDateKey(now);
+  const todayExpenses = calculateDailyTotals(transactions, now).expenses;
+  const dailyLimit = Number(userLimit.daily_limit);
 
   console.log(
-    `[LimitCheck] User ${user_id} - Today: ${today}, Expenses: ${todayExpenses}, Limit: ${userLimit.daily_limit}`
+    `[LimitCheck] User ${user_id} - Today: ${today}, Expenses: ${todayExpenses}, Limit: ${dailyLimit}`
   );
 
-  if (todayExpenses >= userLimit.daily_limit) {
+  if (todayExpenses >= dailyLimit) {
     // Only create one notification per day
     const notifications = await getUserNotifications(user_id);
     const alreadyNotified = notifications.some(
       (n) =>
         n.message.includes("Daily spending limit alert") &&
         n.created_at &&
-        new Date(n.created_at).toISOString().split("T")[0] === today
+        parseTransactionDateKey(n.created_at) === today
     );
     if (!alreadyNotified) {
       const message = `⚠️ Daily spending limit alert! You've spent ${todayExpenses.toFixed(
         2
-      )} today, which has reached or exceeded your daily limit of ${userLimit.daily_limit.toFixed(
+      )} today, which has reached or exceeded your daily limit of ${dailyLimit.toFixed(
         2
       )}.`;
       await createNotification(user_id, message);
@@ -71,45 +71,35 @@ export async function checkMonthlyLimit(
     return;
   }
 
-  const currentMonth = new Date().getMonth();
-  const currentYear = new Date().getFullYear();
-
-  const monthlyExpenses = transactions
-    .filter((t) => {
-      if (!t.created_at) return false;
-      const transactionDate = new Date(t.created_at);
-      return (
-        transactionDate.getMonth() === currentMonth &&
-        transactionDate.getFullYear() === currentYear &&
-        t.type === "expense"
-      );
-    })
-    .reduce((sum, t) => sum + Number(t.amount), 0);
+  const now = new Date();
+  const currentMonth = now.getMonth();
+  const currentYear = now.getFullYear();
+  const currentMonthKey = `${currentYear}-${String(currentMonth + 1).padStart(
+    2,
+    "0"
+  )}`;
+  const monthlyExpenses = calculateMonthlyTotals(transactions, now).expenses;
+  const monthlyLimit = Number(userLimit.monthly_limit);
 
   console.log(
     `[LimitCheck] User ${user_id} - Month: ${
       currentMonth + 1
-    }/${currentYear}, Expenses: ${monthlyExpenses}, Limit: ${
-      userLimit.monthly_limit
-    }`
+    }/${currentYear}, Expenses: ${monthlyExpenses}, Limit: ${monthlyLimit}`
   );
 
-  if (monthlyExpenses >= userLimit.monthly_limit) {
+  if (monthlyExpenses >= monthlyLimit) {
     // Only create one notification per month
     const notifications = await getUserNotifications(user_id);
     const alreadyNotified = notifications.some((n) => {
       if (!n.message.includes("Monthly spending limit alert") || !n.created_at)
         return false;
-      const notifDate = new Date(n.created_at);
-      return (
-        notifDate.getMonth() === currentMonth &&
-        notifDate.getFullYear() === currentYear
-      );
+      const notifKey = parseTransactionDateKey(n.created_at);
+      return notifKey !== null && notifKey.slice(0, 7) === currentMonthKey;
     });
     if (!alreadyNotified) {
       const message = `⚠️ Monthly spending limit alert! You've spent ${monthlyExpenses.toFixed(
         2
-      )} this month, which has reached or exceeded your monthly limit of ${userLimit.monthly_limit.toFixed(
+      )} this month, which has reached or exceeded your monthly limit of ${monthlyLimit.toFixed(
         2
       )}.`;
       await createNotification(user_id, message);

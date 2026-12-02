@@ -23,7 +23,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
     // Check for stored user data on mount
     const storedUser = localStorage.getItem("user");
     if (storedUser) {
-      setUser(JSON.parse(storedUser));
+      try {
+        const parsedUser = JSON.parse(storedUser);
+        if (parsedUser?.token && typeof parsedUser.token === "string") {
+          const parts = parsedUser.token.split(".");
+          if (parts.length === 3) {
+            const tokenData = JSON.parse(atob(parts[1]));
+            if (!tokenData.exp || tokenData.exp * 1000 > Date.now()) {
+              setUser(parsedUser);
+            } else {
+              localStorage.removeItem("user");
+            }
+          } else {
+            localStorage.removeItem("user");
+          }
+        } else {
+          // Clear stale sessions created before token issuance on registration
+          localStorage.removeItem("user");
+        }
+      } catch {
+        localStorage.removeItem("user");
+      }
     }
     setLoading(false);
   }, []);
@@ -116,6 +136,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
         id: data.user.id,
         name: data.user.name,
         email: data.user.email,
+        token: data.token,
         currency: data.user.currency || "NGN", // Default to NGN if not provided
       };
 

@@ -53,6 +53,21 @@ export function createEmptyStage4MockStore(): MockStage4Store {
 }
 
 const defaultStage4MockStore: MockStage4Store = createEmptyStage4MockStore();
+let mockMetadataProbeOverride: {
+  sgc_tbl?: string | null;
+  has_reversal_tx_col?: boolean;
+  has_linked_tx_col?: boolean;
+} | null = null;
+
+export function setStage4MetadataProbeForTesting(
+  override: {
+    sgc_tbl?: string | null;
+    has_reversal_tx_col?: boolean;
+    has_linked_tx_col?: boolean;
+  } | null
+): void {
+  mockMetadataProbeOverride = override;
+}
 
 export function resetStage4MockStore(
   target: MockStage4Store = defaultStage4MockStore
@@ -63,6 +78,7 @@ export function resetStage4MockStore(
   target.recurringExpenseRules = empty.recurringExpenseRules;
   target.upcomingExpenses = empty.upcomingExpenses;
   target.seq = empty.seq;
+  mockMetadataProbeOverride = null;
 }
 
 function nowIso(): string {
@@ -162,13 +178,20 @@ export function runStage4MockQuery(
   // Stage 4 table existence & transaction link inspection queries (used by Stage 1-3 guards)
   if (
     upper.includes("TO_REGCLASS('PUBLIC.SAVINGS_GOAL_CONTRIBUTIONS')") &&
-    upper.includes("HAS_REVERSAL_TX_COL")
+    (upper.includes("HAS_REVERSAL_TX_COL") || upper.includes("HAS_LINKED_TX_COL"))
   ) {
     return {
       rows: [
         {
-          sgc_tbl: "savings_goal_contributions",
-          has_reversal_tx_col: true,
+          sgc_tbl:
+            mockMetadataProbeOverride &&
+            "sgc_tbl" in mockMetadataProbeOverride
+              ? mockMetadataProbeOverride.sgc_tbl
+              : "savings_goal_contributions",
+          has_reversal_tx_col:
+            mockMetadataProbeOverride?.has_reversal_tx_col ?? true,
+          has_linked_tx_col:
+            mockMetadataProbeOverride?.has_linked_tx_col ?? true,
         },
       ],
       rowCount: 1,
@@ -192,7 +215,7 @@ export function runStage4MockQuery(
 
   if (
     upper.includes("FROM TRANSACTIONS T") &&
-    upper.includes("LEFT JOIN SAVINGS_GOAL_CONTRIBUTIONS SGC") &&
+    upper.includes("LEFT JOIN SAVINGS_GOAL_CONTRIBUTIONS") &&
     upper.includes("WHERE T.USER_ID = $1")
   ) {
     const userId = Number(params[0]);
@@ -206,12 +229,23 @@ export function runStage4MockQuery(
             c.entry_type === "reversal" &&
             c.reversal_transaction_id === t.id
         );
+        const withdrawalRow = stage4State.savingsGoalContributions.find(
+          (c) =>
+            c.user_id === t.user_id &&
+            c.entry_type === "withdrawal" &&
+            c.linked_transaction_id === t.id
+        );
         return {
           ...t,
           category: t.category || "Uncategorized",
           reversal_contribution_id: reversalRow ? Number(reversalRow.id) : null,
           reversed_goal_id: reversalRow ? Number(reversalRow.goal_id) : null,
           is_reversal_compensation: Boolean(reversalRow),
+          withdrawal_contribution_id: withdrawalRow
+            ? Number(withdrawalRow.id)
+            : null,
+          withdrawal_goal_id: withdrawalRow ? Number(withdrawalRow.goal_id) : null,
+          is_goal_withdrawal: Boolean(withdrawalRow),
         };
       });
     return { rows, rowCount: rows.length };
@@ -451,6 +485,36 @@ export function runStage4MockQuery(
       .filter((c) => c.goal_id === goalId && c.user_id === userId)
       .sort((a, b) => a.occurred_on.localeCompare(b.occurred_on) || a.id - b.id)
       .map((c) => ({ ...c }));
+    return { rows, rowCount: rows.length };
+  }
+
+  if (
+    upper.startsWith("SELECT REVERSAL_TRANSACTION_ID FROM SAVINGS_GOAL_CONTRIBUTIONS")
+  ) {
+    const userId = Number(params[0]);
+    const rows = stage4State.savingsGoalContributions
+      .filter(
+        (c) =>
+          c.user_id === userId &&
+          c.entry_type === "reversal" &&
+          c.reversal_transaction_id !== null
+      )
+      .map((c) => ({ reversal_transaction_id: c.reversal_transaction_id }));
+    return { rows, rowCount: rows.length };
+  }
+
+  if (
+    upper.startsWith("SELECT LINKED_TRANSACTION_ID FROM SAVINGS_GOAL_CONTRIBUTIONS")
+  ) {
+    const userId = Number(params[0]);
+    const rows = stage4State.savingsGoalContributions
+      .filter(
+        (c) =>
+          c.user_id === userId &&
+          c.entry_type === "withdrawal" &&
+          c.linked_transaction_id !== null
+      )
+      .map((c) => ({ linked_transaction_id: c.linked_transaction_id }));
     return { rows, rowCount: rows.length };
   }
 

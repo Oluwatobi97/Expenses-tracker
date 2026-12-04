@@ -175,16 +175,25 @@ export async function verifyProductionSchemaReadiness(
     nodeEnv?: string;
     databaseUrl?: string;
     enableStage4Routes?: string;
+    dbPool?: unknown;
   } = {}
 ): Promise<void> {
   const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV;
-  const databaseUrl = options.databaseUrl ?? process.env.DATABASE_URL;
   const enableStage4Routes =
     options.enableStage4Routes ?? process.env.ENABLE_STAGE4_ROUTES;
+  const targetPool = options.dbPool ?? pool;
+  const isMockPool = isMockDatabasePool(targetPool);
 
-  // Preserve mock/test environments when DATABASE_URL is unset
-  if (!databaseUrl) {
-    return;
+  // Preserve mock/test environments when operating on the mock pool without an explicit real databaseUrl
+  if (options.dbPool !== undefined) {
+    if (isMockPool) {
+      return;
+    }
+  } else {
+    const effectiveDatabaseUrl = options.databaseUrl ?? process.env.DATABASE_URL;
+    if (!effectiveDatabaseUrl && isMockPool) {
+      return;
+    }
   }
 
   const shouldCheckStage3B = nodeEnv === "production";
@@ -195,7 +204,7 @@ export async function verifyProductionSchemaReadiness(
   }
 
   // If using an explicit custom verifier (tests) or a real PG pool, verify schema readiness
-  if (!options.verifySchema && isMockDatabasePool(pool)) {
+  if (!options.verifySchema && isMockPool) {
     return;
   }
 
@@ -481,23 +490,39 @@ app.get(
              WHERE table_schema = 'public'
                AND table_name = 'savings_goal_contributions'
                AND column_name = 'reversal_transaction_id'
-           ) AS has_reversal_tx_col`
+           ) AS has_reversal_tx_col,
+           EXISTS (
+             SELECT 1
+             FROM information_schema.columns
+             WHERE table_schema = 'public'
+               AND table_name = 'savings_goal_contributions'
+               AND column_name = 'linked_transaction_id'
+           ) AS has_linked_tx_col`
       );
       const probeRow = probeRes.rows[0] ?? {};
-      const canJoinReversals =
-        Boolean(probeRow.sgc_tbl) && Boolean(probeRow.has_reversal_tx_col);
+      const canJoinStage4Metadata =
+        Boolean(probeRow.sgc_tbl) &&
+        Boolean(probeRow.has_reversal_tx_col) &&
+        Boolean(probeRow.has_linked_tx_col);
 
-      const result = canJoinReversals
+      const result = canJoinStage4Metadata
         ? await client.query(
             `SELECT t.*,
-                    sgc.id AS reversal_contribution_id,
-                    sgc.goal_id AS reversed_goal_id,
-                    (sgc.id IS NOT NULL) AS is_reversal_compensation
+                    sgc_rev.id AS reversal_contribution_id,
+                    sgc_rev.goal_id AS reversed_goal_id,
+                    (sgc_rev.id IS NOT NULL) AS is_reversal_compensation,
+                    sgc_wd.id AS withdrawal_contribution_id,
+                    sgc_wd.goal_id AS withdrawal_goal_id,
+                    (sgc_wd.id IS NOT NULL) AS is_goal_withdrawal
              FROM transactions t
-             LEFT JOIN savings_goal_contributions sgc
-               ON sgc.reversal_transaction_id = t.id
-              AND sgc.user_id = t.user_id
-              AND sgc.entry_type = 'reversal'
+             LEFT JOIN savings_goal_contributions sgc_rev
+               ON sgc_rev.reversal_transaction_id = t.id
+              AND sgc_rev.user_id = t.user_id
+              AND sgc_rev.entry_type = 'reversal'
+             LEFT JOIN savings_goal_contributions sgc_wd
+               ON sgc_wd.linked_transaction_id = t.id
+              AND sgc_wd.user_id = t.user_id
+              AND sgc_wd.entry_type = 'withdrawal'
              WHERE t.user_id = $1
              ORDER BY t.date DESC`,
             [targetUserId]
@@ -508,12 +533,39 @@ app.get(
           );
 
       const rows = result.rows.map((row) => {
-        const isReversalComp = Boolean(row.is_reversal_compensation);
         const rowType = String(row.type);
+        if (!canJoinStage4Metadata) {
+          return {
+            ...row,
+            category: row.category || "Uncategorized",
+            is_reversal_compensation: null,
+            is_goal_withdrawal: null,
+            reversal_contribution_id: null,
+            reversed_goal_id: null,
+            withdrawal_contribution_id: null,
+            withdrawal_goal_id: null,
+            income_classification: rowType === "income" ? "unclassified" : null,
+          };
+        }
+
+        const isReversalComp = Boolean(row.is_reversal_compensation);
+        const isGoalWithdrawal = Boolean(row.is_goal_withdrawal);
+        const incomeClassification =
+          rowType !== "income"
+            ? null
+            : isReversalComp && isGoalWithdrawal
+            ? "unclassified"
+            : isReversalComp
+            ? "reversal_compensation"
+            : isGoalWithdrawal
+            ? "goal_withdrawal"
+            : "earned_income";
+
         return {
           ...row,
           category: row.category || "Uncategorized",
           is_reversal_compensation: isReversalComp,
+          is_goal_withdrawal: isGoalWithdrawal,
           reversal_contribution_id:
             row.reversal_contribution_id !== null &&
             row.reversal_contribution_id !== undefined
@@ -524,12 +576,17 @@ app.get(
             row.reversed_goal_id !== undefined
               ? Number(row.reversed_goal_id)
               : null,
-          income_classification:
-            rowType === "income"
-              ? isReversalComp
-                ? "reversal_compensation"
-                : "earned_income"
+          withdrawal_contribution_id:
+            row.withdrawal_contribution_id !== null &&
+            row.withdrawal_contribution_id !== undefined
+              ? Number(row.withdrawal_contribution_id)
               : null,
+          withdrawal_goal_id:
+            row.withdrawal_goal_id !== null &&
+            row.withdrawal_goal_id !== undefined
+              ? Number(row.withdrawal_goal_id)
+              : null,
+          income_classification: incomeClassification,
         };
       });
       res.json(rows);
@@ -1308,7 +1365,14 @@ if (process.env.ENABLE_STAGE4_ROUTES !== "false") {
   app.use(
     "/api",
     createStage4Router(pool, authenticateToken, {
-      verifySchema: () => verifyDatabaseSchema(pool),
+      verifySchema: async () => {
+        const client = await pool.connect();
+        try {
+          return await verifyDatabaseSchema(client);
+        } finally {
+          client.release();
+        }
+      },
     })
   );
 }

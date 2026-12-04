@@ -47,6 +47,11 @@ function createFakeMigrationClient(options: {
     reversalFkReferencedSchema?: string;
     reversalFkReferencedTable?: string;
     reversalFkReferencedColumns?: string[];
+    hasReversalCheckConstraint?: boolean;
+    reversalCheckDeferrable?: boolean;
+    reversalCheckDefinition?: string;
+    hasReversalTxIndex?: boolean;
+    reversalTxIndexDef?: string;
   };
   initialAppliedMigrations?: Array<{ version: string; checksum: string }>;
   failOnSqlSubstring?: string;
@@ -290,6 +295,7 @@ function createFakeMigrationClient(options: {
           confdeltype: string;
           condeferrable: boolean;
           condeferred: boolean;
+          definition: string;
           referenced_schema: string | null;
           referenced_table: string | null;
           local_columns: string[];
@@ -306,6 +312,7 @@ function createFakeMigrationClient(options: {
             confdeltype: " ",
             condeferrable: Boolean(existing.reversalUniqueDeferrable),
             condeferred: false,
+            definition: "UNIQUE (reversal_transaction_id)",
             referenced_schema: null,
             referenced_table: null,
             local_columns: ["reversal_transaction_id"],
@@ -323,6 +330,8 @@ function createFakeMigrationClient(options: {
             confdeltype: existing.reversalFkDelType ?? "r",
             condeferrable: Boolean(existing.reversalFkDeferrable),
             condeferred: false,
+            definition:
+              "FOREIGN KEY (reversal_transaction_id, user_id, reversal_tx_type) REFERENCES transactions(id, user_id, type) ON DELETE RESTRICT",
             referenced_schema: existing.reversalFkReferencedSchema ?? "public",
             referenced_table: existing.reversalFkReferencedTable ?? "transactions",
             local_columns: existing.reversalFkLocalColumns ?? [
@@ -338,10 +347,53 @@ function createFakeMigrationClient(options: {
           });
         }
 
+        const includeCheck =
+          existing.hasReversalCheckConstraint ??
+          Boolean(existing.hasReversalTransactionColumns);
+        if (includeCheck) {
+          rows.push({
+            conname: "chk_goal_contrib_reversal_tx_consistency",
+            contype: "c",
+            confdeltype: " ",
+            condeferrable: Boolean(existing.reversalCheckDeferrable),
+            condeferred: false,
+            definition:
+              existing.reversalCheckDefinition ??
+              "CHECK (((((entry_type)::text <> 'reversal'::text) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND (((reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))))",
+            referenced_schema: null,
+            referenced_table: null,
+            local_columns: [],
+            referenced_columns: null,
+          });
+        }
+
         const filtered = upper.includes("NOT C.CONDEFERRABLE")
           ? rows.filter((r) => !r.condeferrable && !r.condeferred)
           : rows;
         return { rows: filtered, rowCount: filtered.length };
+      }
+
+      if (
+        upper.includes("FROM PG_INDEXES") &&
+        upper.includes("TABLENAME = 'SAVINGS_GOAL_CONTRIBUTIONS'")
+      ) {
+        const includeIndex =
+          existing.hasReversalTxIndex ??
+          Boolean(existing.hasReversalTransactionColumns);
+        if (!includeIndex) {
+          return { rows: [], rowCount: 0 };
+        }
+        return {
+          rows: [
+            {
+              indexname: "idx_goal_contributions_reversal_tx",
+              indexdef:
+                existing.reversalTxIndexDef ??
+                "CREATE INDEX idx_goal_contributions_reversal_tx ON public.savings_goal_contributions USING btree (reversal_transaction_id) WHERE (reversal_transaction_id IS NOT NULL)",
+            },
+          ],
+          rowCount: 1,
+        };
       }
 
       if (upper.includes("FROM PG_CONSTRAINT") || upper.includes("FROM PG_INDEXES")) {
@@ -870,6 +922,8 @@ describe("stage 4 migration SQL contracts & schema inspection", () => {
       hasUniqueReversalTxConstraint: true,
       hasCompositeFkToTransactions: true,
       fkOnDeleteRestrict: true,
+      hasConsistencyCheckConstraint: true,
+      hasReversalTxIndex: true,
     });
     assert.equal(stage4Status.readyForStage4, true);
     assert.deepEqual(stage4Status.stage4Tables, {
@@ -994,6 +1048,83 @@ describe("stage 4 migration SQL contracts & schema inspection", () => {
     assert.equal(wrongOrderStatus.reversalTransactionLinks.hasCompositeFkToTransactions, false);
     assert.equal(wrongOrderStatus.reversalTransactionLinksReady, false);
     assert.equal(wrongOrderStatus.readyForStage4, false);
+
+    // Missing migration 010 CHECK constraint or partial index must fail Stage 4 readiness
+    const missingCheckClient = createFakeMigrationClient({
+      existingSchema: {
+        hasUsers: true,
+        usersActiveExists: true,
+        hasTransactions: true,
+        transactionsDateType: "timestamp with time zone",
+        transactionsCategoryExists: true,
+        transactionsUserIdNotNull: true,
+        transactionsHasIdUserUnique: true,
+        transactionsHasIdUserTypeUnique: true,
+        hasMonthlyBudgets: true,
+        hasSavingsGoals: true,
+        hasSavingsGoalContributions: true,
+        hasRecurringExpenseRules: true,
+        hasUpcomingExpenses: true,
+        contributionsImmutabilityTriggerExists: true,
+        hasReversalTransactionColumns: true,
+        hasReversalCheckConstraint: false,
+      },
+    });
+    const missingCheckStatus = await verifyDatabaseSchema(missingCheckClient.client);
+    assert.equal(missingCheckStatus.reversalTransactionLinks.hasConsistencyCheckConstraint, false);
+    assert.equal(missingCheckStatus.reversalTransactionLinks.hasReversalTxIndex, true);
+    assert.equal(missingCheckStatus.reversalTransactionLinksReady, false);
+    assert.equal(missingCheckStatus.readyForStage4, false);
+
+    const bogusCheckClient = createFakeMigrationClient({
+      existingSchema: {
+        hasUsers: true,
+        usersActiveExists: true,
+        hasTransactions: true,
+        transactionsDateType: "timestamp with time zone",
+        transactionsCategoryExists: true,
+        transactionsUserIdNotNull: true,
+        transactionsHasIdUserUnique: true,
+        transactionsHasIdUserTypeUnique: true,
+        hasMonthlyBudgets: true,
+        hasSavingsGoals: true,
+        hasSavingsGoalContributions: true,
+        hasRecurringExpenseRules: true,
+        hasUpcomingExpenses: true,
+        contributionsImmutabilityTriggerExists: true,
+        hasReversalTransactionColumns: true,
+        reversalCheckDefinition: "CHECK (true)",
+      },
+    });
+    const bogusCheckStatus = await verifyDatabaseSchema(bogusCheckClient.client);
+    assert.equal(bogusCheckStatus.reversalTransactionLinks.hasConsistencyCheckConstraint, false);
+    assert.equal(bogusCheckStatus.readyForStage4, false);
+
+    const missingIndexClient = createFakeMigrationClient({
+      existingSchema: {
+        hasUsers: true,
+        usersActiveExists: true,
+        hasTransactions: true,
+        transactionsDateType: "timestamp with time zone",
+        transactionsCategoryExists: true,
+        transactionsUserIdNotNull: true,
+        transactionsHasIdUserUnique: true,
+        transactionsHasIdUserTypeUnique: true,
+        hasMonthlyBudgets: true,
+        hasSavingsGoals: true,
+        hasSavingsGoalContributions: true,
+        hasRecurringExpenseRules: true,
+        hasUpcomingExpenses: true,
+        contributionsImmutabilityTriggerExists: true,
+        hasReversalTransactionColumns: true,
+        hasReversalTxIndex: false,
+      },
+    });
+    const missingIndexStatus = await verifyDatabaseSchema(missingIndexClient.client);
+    assert.equal(missingIndexStatus.reversalTransactionLinks.hasConsistencyCheckConstraint, true);
+    assert.equal(missingIndexStatus.reversalTransactionLinks.hasReversalTxIndex, false);
+    assert.equal(missingIndexStatus.reversalTransactionLinksReady, false);
+    assert.equal(missingIndexStatus.readyForStage4, false);
 
     // Missing trigger must prevent readyForStage4 while preserving readyForStage3B
     const missingTriggerClient = createFakeMigrationClient({
@@ -1175,6 +1306,8 @@ describe("stage 4 migration SQL contracts & schema inspection", () => {
           hasUniqueReversalTxConstraint: true,
           hasCompositeFkToTransactions: true,
           fkOnDeleteRestrict: true,
+          hasConsistencyCheckConstraint: true,
+          hasReversalTxIndex: true,
         },
         readyForStage4: true,
         ...overrides,
@@ -1263,6 +1396,30 @@ describe("stage 4 migration SQL contracts & schema inspection", () => {
     await verifyProductionSchemaReadiness({
       nodeEnv: "production",
       databaseUrl: "postgres://example",
+      verifySchema: async () => baseSchema({ readyForStage3B: true, readyForStage4: true }),
+    });
+
+    // 6. Non-mock pool with DATABASE_URL unset must STILL enforce readiness
+    const nonMockPool = { query: async () => ({ rows: [], rowCount: 0 }), connect: async () => ({}) };
+    await assert.rejects(
+      () =>
+        verifyProductionSchemaReadiness({
+          nodeEnv: "development",
+          databaseUrl: "",
+          dbPool: nonMockPool,
+          verifySchema: async () =>
+            baseSchema({
+              readyForStage3B: true,
+              reversalTransactionLinksReady: false,
+              readyForStage4: false,
+            }),
+        }),
+      /Stage 4/i
+    );
+    await verifyProductionSchemaReadiness({
+      nodeEnv: "development",
+      databaseUrl: "",
+      dbPool: nonMockPool,
       verifySchema: async () => baseSchema({ readyForStage3B: true, readyForStage4: true }),
     });
   });

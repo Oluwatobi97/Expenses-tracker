@@ -7,7 +7,13 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import jwt from "jsonwebtoken";
 import { app } from "../server.js";
-import { resetMockStoreForTesting } from "../config/db.config.js";
+import { Pool } from "pg";
+import pool, {
+  createPoolFromEnv,
+  isMockDatabasePool,
+  resetMockStoreForTesting,
+} from "../config/db.config.js";
+import { setStage4MetadataProbeForTesting } from "../db/stage4MockQuery.js";
 import { createStage4Router } from "../routes/stage4Routes.js";
 import { SchemaVerificationResult } from "../db/migrate.js";
 import { calculateTotals } from "../utils/financial.js";
@@ -1038,7 +1044,7 @@ describe("Stage 4 HTTP API Integration Tests (Mock DB Mode)", () => {
       assert.equal(badOccDueDate.status, 400);
     });
 
-    it("Final corrective checkpoint: GET /api/transactions/:userId distinguishes reversal compensation from ordinary earned income without altering Safe-to-Spend", async () => {
+    it("Final corrective checkpoint: GET /api/transactions/:userId distinguishes earned_income, reversal_compensation, goal_withdrawal, and unclassified fallback without duplicating rows or altering Safe-to-Spend", async () => {
       const token = signToken(35, "reporting@example.com");
 
       const salaryRes = await apiRequest("/api/transactions", {
@@ -1057,10 +1063,11 @@ describe("Stage 4 HTTP API Integration Tests (Mock DB Mode)", () => {
       const goalRes = await apiRequest("/api/savings-goals", {
         method: "POST",
         token,
-        body: { name: "Emergency", category: "Salary", target_amount: 80000, currency: "NGN" },
+        body: { name: "Emergency", category: "Salary", target_amount: 150000, currency: "NGN" },
       });
       const goalId = goalRes.data.goal.id;
 
+      // Deposit 1 -> Reversed (creates income reversal_compensation)
       const depRes = await apiRequest(`/api/savings-goals/${goalId}/contributions`, {
         method: "POST",
         token,
@@ -1085,36 +1092,95 @@ describe("Stage 4 HTTP API Integration Tests (Mock DB Mode)", () => {
       assert.equal(revRes.data.compensating_transaction.is_reversal_compensation, true);
       assert.equal(revRes.data.compensating_transaction.income_classification, "reversal_compensation");
 
+      // Deposit 2 + Linked Goal Withdrawal (creates income goal_withdrawal)
+      const dep2Res = await apiRequest(`/api/savings-goals/${goalId}/contributions`, {
+        method: "POST",
+        token,
+        body: {
+          entry_type: "deposit",
+          amount: 50000,
+          occurred_on: "2026-11-04",
+          record_transaction: true,
+        },
+      });
+      assert.equal(dep2Res.status, 201);
+
+      const wdRes = await apiRequest(`/api/savings-goals/${goalId}/contributions`, {
+        method: "POST",
+        token,
+        body: {
+          entry_type: "withdrawal",
+          amount: 20000,
+          occurred_on: "2026-11-05",
+          record_transaction: true,
+        },
+      });
+      assert.equal(wdRes.status, 201);
+      assert.equal(wdRes.data.transaction.type, "income");
+      assert.equal(wdRes.data.transaction.is_goal_withdrawal, true);
+      assert.equal(wdRes.data.transaction.income_classification, "goal_withdrawal");
+
       const txListRes = await apiRequest("/api/transactions/35", { token });
       assert.equal(txListRes.status, 200);
-      assert.equal(txListRes.data.length, 3);
+      // 5 distinct transactions (no duplicate rows from dual LEFT JOIN)
+      assert.equal(txListRes.data.length, 5);
 
       const salaryTx = txListRes.data.find((t: any) => t.id === salaryRes.data.id);
       const depositTx = txListRes.data.find((t: any) => t.id === depRes.data.transaction.id);
       const revCompTx = txListRes.data.find(
         (t: any) => t.id === revRes.data.compensating_transaction.id
       );
+      const withdrawalTx = txListRes.data.find((t: any) => t.id === wdRes.data.transaction.id);
 
       assert.equal(salaryTx.is_reversal_compensation, false);
+      assert.equal(salaryTx.is_goal_withdrawal, false);
       assert.equal(salaryTx.reversal_contribution_id, null);
+      assert.equal(salaryTx.withdrawal_contribution_id, null);
       assert.equal(salaryTx.income_classification, "earned_income");
 
       assert.equal(depositTx.is_reversal_compensation, false);
+      assert.equal(depositTx.is_goal_withdrawal, false);
       assert.equal(depositTx.income_classification, null);
 
       assert.equal(revCompTx.type, "income");
       assert.equal(revCompTx.is_reversal_compensation, true);
+      assert.equal(revCompTx.is_goal_withdrawal, false);
       assert.equal(revCompTx.reversal_contribution_id, revRes.data.reversal.id);
       assert.equal(revCompTx.income_classification, "reversal_compensation");
 
-      // Safe-to-Spend still equals 120,000 (120,000 earned - 30,000 savings + 30,000 reversal comp)
-      assert.equal(calculateTotals(txListRes.data).balance, 120000);
+      assert.equal(withdrawalTx.type, "income");
+      assert.equal(withdrawalTx.is_reversal_compensation, false);
+      assert.equal(withdrawalTx.is_goal_withdrawal, true);
+      assert.equal(withdrawalTx.withdrawal_contribution_id, wdRes.data.contribution.id);
+      assert.equal(withdrawalTx.withdrawal_goal_id, goalId);
+      assert.equal(withdrawalTx.income_classification, "goal_withdrawal");
+
+      // Safe-to-Spend still equals 90,000 (120k - 30k + 30k - 50k + 20k)
+      assert.equal(calculateTotals(txListRes.data).balance, 90000);
+
+      // Metadata-unavailable fallback: must NOT assert is_reversal_compensation: false or income_classification: "earned_income"
+      setStage4MetadataProbeForTesting({ has_reversal_tx_col: false, has_linked_tx_col: false });
+      try {
+        const fallbackRes = await apiRequest("/api/transactions/35", { token });
+        assert.equal(fallbackRes.status, 200);
+        assert.equal(fallbackRes.data.length, 5);
+        for (const row of fallbackRes.data) {
+          assert.equal(row.is_reversal_compensation, null);
+          assert.equal(row.is_goal_withdrawal, null);
+          assert.equal(row.reversal_contribution_id, null);
+          assert.equal(row.withdrawal_contribution_id, null);
+          if (row.type === "income") {
+            assert.equal(row.income_classification, "unclassified");
+          } else {
+            assert.equal(row.income_classification, null);
+          }
+        }
+      } finally {
+        setStage4MetadataProbeForTesting(null);
+      }
     });
 
-    it("Final corrective checkpoint: direct Stage 4 router enforces readiness outside production with controlled 503 and recovers once ready", async () => {
-      let schemaReady = false;
-      let verifyCount = 0;
-
+    it("Stage 4 readiness: enforces readiness for every non-mock pool regardless of DATABASE_URL, supports alternate PG pool configs, bypasses mock pools, respects ENABLE_STAGE4_ROUTES=false, coalesces concurrent checks, and retries after failures", async () => {
       const makeStatus = (ready: boolean): SchemaVerificationResult => ({
         schemaMigrationsExists: true,
         appliedMigrations: [],
@@ -1151,71 +1217,310 @@ describe("Stage 4 HTTP API Integration Tests (Mock DB Mode)", () => {
           hasUniqueReversalTxConstraint: ready,
           hasCompositeFkToTransactions: ready,
           fkOnDeleteRestrict: ready,
+          hasConsistencyCheckConstraint: ready,
+          hasReversalTxIndex: ready,
         },
         readyForStage4: ready,
       });
 
-      const fakeRealPool: any = {
-        connect: async () => ({
-          query: async () => ({ rows: [], rowCount: 0 }),
-          release: () => {},
-        }),
-        query: async () => ({ rows: [], rowCount: 0 }),
+      const injectAuth = (req: any, _res: any, next: any) => {
+        req.authUser = { userId: 40, email: "direct@example.com" };
+        next();
       };
 
-      const directApp = express();
-      directApp.use(express.json());
-      directApp.use(
-        "/api",
-        createStage4Router(
-          fakeRealPool,
-          (req: any, _res, next) => {
-            req.authUser = { userId: 40, email: "direct@example.com" };
-            next();
-          },
-          {
-            shouldEnforceReadiness: () => true,
-            verifySchema: async () => {
-              verifyCount += 1;
-              return makeStatus(schemaReady);
-            },
-          }
-        )
-      );
-
-      let directServer: http.Server | null = null;
-      try {
+      const startDirectRouterServer = async (router: express.Router) => {
+        const directApp = express();
+        directApp.use(express.json());
+        directApp.use("/api", router);
+        let srv!: http.Server;
         await new Promise<void>((resolve) => {
-          directServer = http.createServer(directApp);
-          directServer.listen(0, "127.0.0.1", () => resolve());
+          srv = http.createServer(directApp);
+          srv.listen(0, "127.0.0.1", () => resolve());
         });
-        const addr = directServer!.address() as AddressInfo;
-        const directBase = `http://127.0.0.1:${addr.port}`;
+        const addr = srv.address() as AddressInfo;
+        return {
+          url: `http://127.0.0.1:${addr.port}`,
+          close: () =>
+            new Promise<void>((resolve, reject) =>
+              srv.close((err) => (err ? reject(err) : resolve()))
+            ),
+        };
+      };
 
-        // 1. Before migrations complete -> returns controlled 503 with stage4_schema_not_ready (never 500)
-        const notReadyRes = await fetch(`${directBase}/api/savings-goals`);
-        assert.equal(notReadyRes.status, 503);
-        const notReadyJson = await notReadyRes.json();
-        assert.equal(notReadyJson.error_code, "stage4_schema_not_ready");
-        assert.equal(verifyCount, 1);
+      const makeFakeRealPool = (sqlLog: string[] = []): any => ({
+        connect: async () => ({
+          query: async (sql: string) => {
+            sqlLog.push(sql);
+            return { rows: [], rowCount: 0 };
+          },
+          release: () => {},
+        }),
+        query: async (sql: string) => {
+          sqlLog.push(sql);
+          return { rows: [], rowCount: 0 };
+        },
+      });
 
-        // 2. Failure is not permanently cached; next request retries and succeeds once ready
-        schemaReady = true;
-        const readyRes = await fetch(`${directBase}/api/savings-goals`);
-        assert.equal(readyRes.status, 200);
-        assert.equal(verifyCount, 2);
+      const prevDatabaseUrl = process.env.DATABASE_URL;
+      const prevEnableStage4 = process.env.ENABLE_STAGE4_ROUTES;
 
-        // 3. Subsequent request reuses cached readiness (no extra schema check queries)
-        const cachedRes = await fetch(`${directBase}/api/savings-goals`);
-        assert.equal(cachedRes.status, 200);
-        assert.equal(verifyCount, 2);
+      try {
+        // 1. Real pool WITH DATABASE_URL set enforces readiness without shouldEnforceReadiness override
+        process.env.DATABASE_URL = "postgres://user:pass@localhost:5432/cadence";
+        delete process.env.ENABLE_STAGE4_ROUTES;
+        let checksWithUrl = 0;
+        const srv1 = await startDirectRouterServer(
+          createStage4Router(makeFakeRealPool(), injectAuth, {
+            verifySchema: async () => {
+              checksWithUrl += 1;
+              return makeStatus(false);
+            },
+          })
+        );
+        try {
+          const res1 = await fetch(`${srv1.url}/api/savings-goals`);
+          assert.equal(res1.status, 503);
+          assert.equal((await res1.json()).error_code, "stage4_schema_not_ready");
+          assert.equal(checksWithUrl, 1);
+        } finally {
+          await srv1.close();
+        }
+
+        // 2. Real pool WITH DATABASE_URL UNSET still enforces readiness (no bypass!) & prevents missing-table queries
+        delete process.env.DATABASE_URL;
+        const executedQueries: string[] = [];
+        let checksWithoutUrl = 0;
+        const srv2 = await startDirectRouterServer(
+          createStage4Router(makeFakeRealPool(executedQueries), injectAuth, {
+            verifySchema: async () => {
+              checksWithoutUrl += 1;
+              return makeStatus(false);
+            },
+          })
+        );
+        try {
+          const res2 = await fetch(`${srv2.url}/api/savings-goals`);
+          assert.equal(res2.status, 503);
+          assert.equal((await res2.json()).error_code, "stage4_schema_not_ready");
+          assert.equal(checksWithoutUrl, 1);
+          assert.equal(executedQueries.length, 0);
+        } finally {
+          await srv2.close();
+        }
+
+        // 3. Real pools configured via alternate PG env vars (PGHOST/PGDATABASE) or explicit new Pool({...}) options
+        const altEnvPool = createPoolFromEnv({
+          PGHOST: "127.0.0.1",
+          PGDATABASE: "cadence_test",
+          PGUSER: "postgres",
+        });
+        const explicitPgPool = new Pool({
+          host: "127.0.0.1",
+          database: "cadence_test",
+          user: "postgres",
+        });
+        assert.equal(isMockDatabasePool(altEnvPool), false);
+        assert.equal(isMockDatabasePool(explicitPgPool), false);
+
+        for (const realPoolInstance of [altEnvPool, explicitPgPool]) {
+          let altChecks = 0;
+          const srvAlt = await startDirectRouterServer(
+            createStage4Router(realPoolInstance as any, injectAuth, {
+              verifySchema: async () => {
+                altChecks += 1;
+                return makeStatus(false);
+              },
+            })
+          );
+          try {
+            const resAlt = await fetch(`${srvAlt.url}/api/upcoming-expenses`);
+            assert.equal(resAlt.status, 503);
+            assert.equal((await resAlt.json()).error_code, "stage4_schema_not_ready");
+            assert.equal(altChecks, 1);
+          } finally {
+            await srvAlt.close();
+          }
+        }
+        await altEnvPool.end();
+        await explicitPgPool.end();
+
+        // 4. Mock pool retains bypass
+        assert.equal(isMockDatabasePool(pool), true);
+        let mockChecks = 0;
+        const srvMock = await startDirectRouterServer(
+          createStage4Router(pool, injectAuth, {
+            verifySchema: async () => {
+              mockChecks += 1;
+              return makeStatus(false);
+            },
+          })
+        );
+        try {
+          const resMock = await fetch(`${srvMock.url}/api/savings-goals`);
+          assert.equal(resMock.status, 200);
+          assert.equal(mockChecks, 0);
+        } finally {
+          await srvMock.close();
+        }
+
+        // 5. ENABLE_STAGE4_ROUTES=false disables readiness check according to existing design
+        process.env.ENABLE_STAGE4_ROUTES = "false";
+        let disabledChecks = 0;
+        const srvDisabled = await startDirectRouterServer(
+          createStage4Router(makeFakeRealPool(), injectAuth, {
+            verifySchema: async () => {
+              disabledChecks += 1;
+              return makeStatus(false);
+            },
+          })
+        );
+        try {
+          const resDis = await fetch(`${srvDisabled.url}/api/savings-goals`);
+          assert.equal(resDis.status, 200);
+          assert.equal(disabledChecks, 0);
+        } finally {
+          await srvDisabled.close();
+        }
+        delete process.env.ENABLE_STAGE4_ROUTES;
+
+        // 6, 7 & 8. Concurrent requests share ONE verification; failed/thrown verification clears in-flight promise and retries
+        let mode: "throw" | "not_ready" | "ready" = "throw";
+        let concurrentCalls = 0;
+        const srvConc = await startDirectRouterServer(
+          createStage4Router(makeFakeRealPool(), injectAuth, {
+            verifySchema: async () => {
+              concurrentCalls += 1;
+              await new Promise((r) => setTimeout(r, 35));
+              if (mode === "throw") {
+                throw new Error("Transient catalog check failure");
+              }
+              return makeStatus(mode === "ready");
+            },
+          })
+        );
+        try {
+          // Concurrent thrown failures share 1 verification call
+          const failResponses = await Promise.all([
+            fetch(`${srvConc.url}/api/savings-goals`),
+            fetch(`${srvConc.url}/api/savings-goals`),
+            fetch(`${srvConc.url}/api/savings-goals`),
+          ]);
+          for (const r of failResponses) {
+            assert.equal(r.status, 503);
+            assert.equal((await r.json()).error_code, "stage4_schema_not_ready");
+          }
+          assert.equal(concurrentCalls, 1);
+
+          // In-flight promise cleared; concurrent not_ready checks share 1 retry call
+          mode = "not_ready";
+          const notReadyResponses = await Promise.all([
+            fetch(`${srvConc.url}/api/savings-goals`),
+            fetch(`${srvConc.url}/api/savings-goals`),
+          ]);
+          for (const r of notReadyResponses) {
+            assert.equal(r.status, 503);
+          }
+          assert.equal(concurrentCalls, 2);
+
+          // Concurrent recovery shares 1 call, caches verifiedReady = true
+          mode = "ready";
+          const readyResponses = await Promise.all([
+            fetch(`${srvConc.url}/api/savings-goals`),
+            fetch(`${srvConc.url}/api/savings-goals`),
+          ]);
+          for (const r of readyResponses) {
+            assert.equal(r.status, 200);
+          }
+          assert.equal(concurrentCalls, 3);
+
+          // Subsequent call hits cached readiness without calling verifySchema again
+          const cachedRes = await fetch(`${srvConc.url}/api/savings-goals`);
+          assert.equal(cachedRes.status, 200);
+          assert.equal(concurrentCalls, 3);
+        } finally {
+          await srvConc.close();
+        }
       } finally {
-        if (directServer) {
-          await new Promise<void>((resolve, reject) => {
-            directServer!.close((err) => (err ? reject(err) : resolve()));
-          });
+        if (prevDatabaseUrl === undefined) {
+          delete process.env.DATABASE_URL;
+        } else {
+          process.env.DATABASE_URL = prevDatabaseUrl;
+        }
+        if (prevEnableStage4 === undefined) {
+          delete process.env.ENABLE_STAGE4_ROUTES;
+        } else {
+          process.env.ENABLE_STAGE4_ROUTES = prevEnableStage4;
+        }
+      }
+    });
+
+    it("HTTP Stage 4 read endpoints return 503 stage4_schema_not_ready when PostgreSQL throws 42P01 or 42703", async () => {
+      const injectAuth = (req: any, _res: any, next: any) => {
+        req.authUser = { userId: 41, email: "schema-err@example.com" };
+        next();
+      };
+
+      for (const code of ["42P01", "42703"] as const) {
+        const schemaBrokenPool: any = {
+          query: async () => {
+            const err: any = new Error(`Simulated schema error ${code}`);
+            err.code = code;
+            throw err;
+          },
+          connect: async () => ({
+            query: async (sql: string) => {
+              const upper = sql.trim().toUpperCase();
+              if (upper === "BEGIN" || upper === "ROLLBACK") {
+                return { rows: [], rowCount: 0 };
+              }
+              const err: any = new Error(`Simulated schema error ${code}`);
+              err.code = code;
+              throw err;
+            },
+            release: () => {},
+          }),
+        };
+
+        const directApp = express();
+        directApp.use(express.json());
+        directApp.use(
+          "/api",
+          createStage4Router(schemaBrokenPool, injectAuth, {
+            shouldEnforceReadiness: () => false,
+          })
+        );
+
+        let srv!: http.Server;
+        await new Promise<void>((resolve) => {
+          srv = http.createServer(directApp);
+          srv.listen(0, "127.0.0.1", () => resolve());
+        });
+        const addr = srv.address() as AddressInfo;
+        const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+        try {
+          for (const path of [
+            "/api/savings-goals",
+            "/api/savings-goals/summary",
+            "/api/savings-goals/1",
+            "/api/upcoming-expenses",
+            "/api/upcoming-expenses/commitments?month=2026-11",
+            "/api/upcoming-expenses/1",
+            "/api/recurring-expenses",
+            "/api/recurring-expenses/1",
+          ]) {
+            const res = await fetch(`${baseUrl}${path}`);
+            assert.equal(res.status, 503, `Expected 503 for ${path} on ${code}`);
+            const body = await res.json();
+            assert.equal(body.error_code, "stage4_schema_not_ready");
+          }
+        } finally {
+          await new Promise<void>((resolve, reject) =>
+            srv.close((err) => (err ? reject(err) : resolve()))
+          );
         }
       }
     });
   });
 });
+

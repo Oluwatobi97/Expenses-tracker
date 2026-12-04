@@ -934,40 +934,76 @@ function createMockPool() {
   return poolObject;
 }
 
-let pool: Pool;
+export function createPoolFromEnv(
+  env: Record<string, string | undefined> = process.env
+): Pool {
+  const poolBaseOptions = {
+    max: 10,
+    connectionTimeoutMillis: 15000,
+    idleTimeoutMillis: 20000,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10000,
+    allowExitOnIdle: true,
+  };
 
-if (process.env.DATABASE_URL) {
-  try {
-    const ssl = resolveSslConfig(process.env.DATABASE_URL);
-    const dbConfig = {
-      connectionString: process.env.DATABASE_URL,
+  let dbConfig: Record<string, unknown> | null = null;
+  if (env.DATABASE_URL) {
+    const ssl = resolveSslConfig(env.DATABASE_URL);
+    dbConfig = {
+      connectionString: env.DATABASE_URL,
       ...(ssl !== undefined ? { ssl } : {}),
-      max: 10,
-      connectionTimeoutMillis: 15000,
-      idleTimeoutMillis: 20000,
-      keepAlive: true,
-      keepAliveInitialDelayMillis: 10000,
-      allowExitOnIdle: true,
+      ...poolBaseOptions,
     };
-    const rawPool = new Pool(dbConfig);
-    rawPool.on("error", (err) => {
-      if (isTransientConnectionError(err)) {
-        console.warn(
-          "Idle database client disconnected (pool will reconnect on next query):",
-          err.message
-        );
-      } else {
-        console.error("Unexpected error on idle client:", err.message);
-      }
-    });
-    pool = attachResilientPoolRetry(rawPool);
-  } catch (err) {
-    console.warn("[AI Studio] DB not connected — using in-memory mock:", err);
-    pool = createMockPool();
+  } else if (env.PGHOST && env.PGDATABASE) {
+    const ssl = resolveSslConfig();
+    dbConfig = {
+      host: env.PGHOST,
+      database: env.PGDATABASE,
+      ...(env.PGUSER ? { user: env.PGUSER } : {}),
+      ...(env.PGPASSWORD ? { password: env.PGPASSWORD } : {}),
+      ...(env.PGPORT ? { port: Number(env.PGPORT) } : {}),
+      ...(ssl !== undefined ? { ssl } : {}),
+      ...poolBaseOptions,
+    };
+  } else if (env.DB_HOST && env.DB_NAME && env.DB_USER) {
+    const ssl = resolveSslConfig();
+    dbConfig = {
+      host: env.DB_HOST,
+      database: env.DB_NAME,
+      user: env.DB_USER,
+      ...(env.DB_PASSWORD ? { password: env.DB_PASSWORD } : {}),
+      ...(env.DB_PORT ? { port: Number(env.DB_PORT) } : {}),
+      ...(ssl !== undefined ? { ssl } : {}),
+      ...poolBaseOptions,
+    };
   }
-} else {
-  console.warn("[AI Studio] DATABASE_URL not set — using in-memory mock database");
-  pool = createMockPool();
+
+  if (dbConfig) {
+    try {
+      const rawPool = new Pool(dbConfig);
+      rawPool.on("error", (err) => {
+        if (isTransientConnectionError(err)) {
+          console.warn(
+            "Idle database client disconnected (pool will reconnect on next query):",
+            err.message
+          );
+        } else {
+          console.error("Unexpected error on idle client:", err.message);
+        }
+      });
+      return attachResilientPoolRetry(rawPool);
+    } catch (err) {
+      console.warn("[AI Studio] DB not connected — using in-memory mock:", err);
+      return createMockPool();
+    }
+  }
+
+  console.warn(
+    "[AI Studio] PostgreSQL environment variables not set — using in-memory mock database"
+  );
+  return createMockPool();
 }
+
+const pool: Pool = createPoolFromEnv(process.env);
 
 export default pool;

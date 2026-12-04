@@ -74,6 +74,8 @@ export interface CreateContributionResult {
     date: string;
     description: string;
     category: string;
+    is_goal_withdrawal: boolean;
+    income_classification: "goal_withdrawal" | null;
   } | null;
   progress: SavingsGoalProgressResult;
 }
@@ -147,40 +149,48 @@ export class SavingsGoalService {
     userId: number,
     filters: { status?: SavingsGoalStatus; includeArchived?: boolean } = {}
   ): Promise<SavingsGoalWithProgress[]> {
-    const { goals, allContributions } = await withDatabaseTransaction(
-      this.db,
-      async (client: DbQueryClient) => {
-        const goalsRows = await listSavingsGoalsByUser(client, userId, filters);
-        const contribRows = await listContributionsByUser(client, userId);
-        return { goals: goalsRows, allContributions: contribRows };
-      }
-    );
+    try {
+      const { goals, allContributions } = await withDatabaseTransaction(
+        this.db,
+        async (client: DbQueryClient) => {
+          const goalsRows = await listSavingsGoalsByUser(client, userId, filters);
+          const contribRows = await listContributionsByUser(client, userId);
+          return { goals: goalsRows, allContributions: contribRows };
+        }
+      );
 
-    return goals.map((goal) => ({
-      goal,
-      progress: calculateGoalProgressWithReversals(goal, allContributions),
-    }));
+      return goals.map((goal) => ({
+        goal,
+        progress: calculateGoalProgressWithReversals(goal, allContributions),
+      }));
+    } catch (err) {
+      rethrowStage4Error(err);
+    }
   }
 
   async getGoal(userId: number, goalId: number): Promise<GoalContributionsOverview> {
-    return withDatabaseTransaction(this.db, async (client: DbQueryClient) => {
-      const goal = await findSavingsGoalById(client, userId, goalId);
-      if (!goal) {
-        throw new Stage4NotFoundError("Savings goal not found");
-      }
+    try {
+      return await withDatabaseTransaction(this.db, async (client: DbQueryClient) => {
+        const goal = await findSavingsGoalById(client, userId, goalId);
+        if (!goal) {
+          throw new Stage4NotFoundError("Savings goal not found");
+        }
 
-      const entries = await listContributionsByGoal(client, userId, goalId);
-      const annotated = annotateReversals(entries, goalId);
-      const balance = calculateContributionBalanceWithReversals(entries, goalId);
-      const progress = calculateGoalProgressWithReversals(goal, entries);
+        const entries = await listContributionsByGoal(client, userId, goalId);
+        const annotated = annotateReversals(entries, goalId);
+        const balance = calculateContributionBalanceWithReversals(entries, goalId);
+        const progress = calculateGoalProgressWithReversals(goal, entries);
 
-      return {
-        goal,
-        contributions: annotated,
-        balance,
-        progress,
-      };
-    });
+        return {
+          goal,
+          contributions: annotated,
+          balance,
+          progress,
+        };
+      });
+    } catch (err) {
+      rethrowStage4Error(err);
+    }
   }
 
   async getGoalsSummary(
@@ -190,24 +200,28 @@ export class SavingsGoalService {
       includeArchivedInTotals?: boolean;
     } = {}
   ): Promise<SavingsGoalsCurrencySummary> {
-    const { goals, contributions } = await withDatabaseTransaction(
-      this.db,
-      async (client: DbQueryClient) => {
-        const goalsRows = await listSavingsGoalsByUser(client, userId, {
-          includeArchived: true,
-        });
-        const contribRows = await listContributionsByUser(client, userId);
-        return { goals: goalsRows, contributions: contribRows };
-      }
-    );
+    try {
+      const { goals, contributions } = await withDatabaseTransaction(
+        this.db,
+        async (client: DbQueryClient) => {
+          const goalsRows = await listSavingsGoalsByUser(client, userId, {
+            includeArchived: true,
+          });
+          const contribRows = await listContributionsByUser(client, userId);
+          return { goals: goalsRows, contributions: contribRows };
+        }
+      );
 
-    // Fold reversals per goal so summarizeSavingsGoalsByCurrency receives active contributions only
-    const activeContributions = goals.flatMap((goal) => {
-      const folded = foldGoalContributionReversals(contributions, goal.id);
-      return folded.valid ? folded.activeContributions : [];
-    });
+      // Fold reversals per goal so summarizeSavingsGoalsByCurrency receives active contributions only
+      const activeContributions = goals.flatMap((goal) => {
+        const folded = foldGoalContributionReversals(contributions, goal.id);
+        return folded.valid ? folded.activeContributions : [];
+      });
 
-    return summarizeSavingsGoalsByCurrency(goals, activeContributions, options);
+      return summarizeSavingsGoalsByCurrency(goals, activeContributions, options);
+    } catch (err) {
+      rethrowStage4Error(err);
+    }
   }
 
   async updateGoal(
@@ -403,6 +417,9 @@ export class SavingsGoalService {
             date: insertedTx.date,
             description: insertedTx.description,
             category: insertedTx.category,
+            is_goal_withdrawal: linkedTxType === "income",
+            income_classification:
+              linkedTxType === "income" ? "goal_withdrawal" : null,
           };
           fxRateToNgn = snapshot.fx_rate_to_ngn;
           convertedAmountNgn = snapshot.converted_amount_ngn;

@@ -15,6 +15,7 @@ import { SchemaVerificationResult, verifyDatabaseSchema } from "../db/migrate.js
 import {
   Stage4DomainError,
   Stage4ValidationError,
+  mapDatabaseErrorToStage4Error,
 } from "../utils/stage4Errors.js";
 import { parsePositivePgInt4 } from "../utils/validation.js";
 import {
@@ -81,8 +82,7 @@ export function createStage4ReadinessMiddleware(
     }
     return (
       process.env.ENABLE_STAGE4_ROUTES !== "false" &&
-      !isMockDatabasePool(dbPool) &&
-      Boolean(process.env.DATABASE_URL)
+      !isMockDatabasePool(dbPool)
     );
   };
 
@@ -118,7 +118,12 @@ export function createStage4ReadinessMiddleware(
 
     try {
       if (!inFlightCheck) {
-        inFlightCheck = runVerification();
+        const checkPromise = runVerification().finally(() => {
+          if (inFlightCheck === checkPromise) {
+            inFlightCheck = null;
+          }
+        });
+        inFlightCheck = checkPromise;
       }
       const outcome = await inFlightCheck;
       if (!outcome.ready) {
@@ -135,8 +140,6 @@ export function createStage4ReadinessMiddleware(
         message: STAGE4_NOT_READY_MESSAGE,
         error_code: "stage4_schema_not_ready",
       });
-    } finally {
-      inFlightCheck = null;
     }
   };
 }
@@ -158,6 +161,13 @@ function handleStage4Error(res: Response, err: unknown, fallbackMessage: string)
     return res.status(err.statusCode).json({
       message: err.message,
       error_code: err.errorCode,
+    });
+  }
+  const mapped = mapDatabaseErrorToStage4Error(err);
+  if (mapped) {
+    return res.status(mapped.statusCode).json({
+      message: mapped.message,
+      error_code: mapped.errorCode,
     });
   }
   console.error(`${fallbackMessage}:`, err);

@@ -22,7 +22,10 @@ import {
   foldGoalContributionReversals,
   summarizeIncomeClassification,
 } from "../utils/savingsGoals.js";
-import { listReversalTransactionIdsByUser } from "../models/savingsGoalRepository.js";
+import {
+  listGoalWithdrawalTransactionIdsByUser,
+  listReversalTransactionIdsByUser,
+} from "../models/savingsGoalRepository.js";
 import { SavingsGoalService } from "../services/savingsGoalService.js";
 import { UpcomingExpenseService } from "../services/upcomingExpenseService.js";
 import {
@@ -1592,7 +1595,7 @@ describe("Stage 4 Backend Unit & Transactional Service Tests (Mocked/Fake PG)", 
       );
     });
 
-    it("distinguishes reversal compensation income from ordinary earned income and maps 42P01/42703 to 503 readiness errors", async () => {
+    it("distinguishes earned_income, reversal_compensation, goal_withdrawal, and unclassified without defaulting unknown income to earned_income", async () => {
       const realMockGoalService = new SavingsGoalService(pool);
 
       const { goal } = await realMockGoalService.createGoal(25, {
@@ -1610,7 +1613,7 @@ describe("Stage 4 Backend Unit & Transactional Service Tests (Mocked/Fake PG)", 
         [25, "income", 200000, "2026-11-01", "Monthly Salary", "Salary"]
       );
 
-      // Linked deposit + reversal compensation (which also shares category "Salary" and custom note)
+      // Linked deposit + reversal compensation (restores Safe-to-Spend via income)
       const dep = await realMockGoalService.addContribution(25, goal.id, {
         entry_type: "deposit",
         amount: 45000,
@@ -1629,46 +1632,218 @@ describe("Stage 4 Backend Unit & Transactional Service Tests (Mocked/Fake PG)", 
         }
       );
 
+      // Second linked deposit + linked withdrawal (withdrawal creates income tx that must be goal_withdrawal)
+      await realMockGoalService.addContribution(25, goal.id, {
+        entry_type: "deposit",
+        amount: 30000,
+        occurred_on: "2026-11-04",
+        note: "Second deposit",
+        record_transaction: true,
+        confirm_fx_conversion: false,
+      });
+      const wd = await realMockGoalService.addContribution(25, goal.id, {
+        entry_type: "withdrawal",
+        amount: 10000,
+        occurred_on: "2026-11-05",
+        note: "Goal withdrawal",
+        record_transaction: true,
+        confirm_fx_conversion: false,
+      });
+
       assert.equal(rev.compensating_transaction?.type, "income");
       assert.equal(rev.compensating_transaction?.is_reversal_compensation, true);
       assert.equal(rev.compensating_transaction?.income_classification, "reversal_compensation");
+      assert.equal(wd.transaction?.type, "income");
+      assert.equal(wd.transaction?.is_goal_withdrawal, true);
+      assert.equal(wd.transaction?.income_classification, "goal_withdrawal");
 
       const reversalTxIds = await listReversalTransactionIdsByUser(pool, 25);
+      const withdrawalTxIds = await listGoalWithdrawalTransactionIdsByUser(pool, 25);
       assert.deepEqual(reversalTxIds, [rev.compensating_transaction!.id]);
+      assert.deepEqual(withdrawalTxIds, [wd.transaction!.id]);
 
       const txs = (
         await pool.query("SELECT * FROM transactions WHERE user_id = $1", [25])
       ).rows;
-      const summary = summarizeIncomeClassification(txs, reversalTxIds);
-      assert.deepEqual(summary, {
-        ordinary_earned_income: 200000,
-        reversal_compensation_income: 45000,
-        total_income_cashflow: 245000,
-        earned_income_count: 1,
-        reversal_compensation_count: 1,
-      });
       const ordinaryTx = txs.find((t: any) => t.description === "Monthly Salary");
       assert.ok(ordinaryTx);
+
+      // 1. Reversal compensation with explicit metadata
       assert.equal(
-        classifyTransactionIncomeSource(ordinaryTx, reversalTxIds),
-        "earned_income"
-      );
-      assert.equal(
-        classifyTransactionIncomeSource(
-          { id: String(rev.compensating_transaction!.id), type: "income" },
-          reversalTxIds
-        ),
+        classifyTransactionIncomeSource({
+          id: "900",
+          type: "income",
+          is_reversal_compensation: true,
+        }),
         "reversal_compensation"
       );
       assert.equal(
-        classifyTransactionIncomeSource({ id: "99", type: "savings" }, reversalTxIds),
+        classifyTransactionIncomeSource({
+          id: "901",
+          type: "income",
+          income_classification: "reversal_compensation",
+        }),
+        "reversal_compensation"
+      );
+
+      // 2. Reversal compensation identified through reversal ID set
+      assert.equal(
+        classifyTransactionIncomeSource(
+          { id: String(rev.compensating_transaction!.id), type: "income" },
+          { reversalTransactionIds: reversalTxIds }
+        ),
+        "reversal_compensation"
+      );
+
+      // 3. Missing reversal ID set / missing or incomplete classification metadata -> unclassified
+      assert.equal(classifyTransactionIncomeSource(ordinaryTx), "unclassified");
+      assert.equal(classifyTransactionIncomeSource(ordinaryTx, reversalTxIds), "unclassified");
+      assert.equal(
+        classifyTransactionIncomeSource({
+          id: "10",
+          type: "income",
+          is_reversal_compensation: null,
+          is_goal_withdrawal: null,
+        }),
+        "unclassified"
+      );
+
+      // 4. Missing or invalid transaction ID -> unclassified (even with complete ID sets)
+      assert.equal(
+        classifyTransactionIncomeSource(
+          { type: "income" },
+          { reversalTransactionIds: reversalTxIds, goalWithdrawalTransactionIds: withdrawalTxIds }
+        ),
+        "unclassified"
+      );
+      for (const badId of ["", "abc", "0", "-5", "1.5", "01", "1e2", "2147483648"]) {
+        assert.equal(
+          classifyTransactionIncomeSource(
+            { id: badId, type: "income" },
+            { reversalTransactionIds: reversalTxIds, goalWithdrawalTransactionIds: withdrawalTxIds }
+          ),
+          "unclassified"
+        );
+      }
+
+      // 5. Linked savings-goal withdrawal -> goal_withdrawal (via explicit metadata or ID set)
+      assert.equal(
+        classifyTransactionIncomeSource(
+          { id: String(wd.transaction!.id), type: "income" },
+          { reversalTransactionIds: reversalTxIds, goalWithdrawalTransactionIds: withdrawalTxIds }
+        ),
+        "goal_withdrawal"
+      );
+      assert.equal(
+        classifyTransactionIncomeSource({
+          id: String(wd.transaction!.id),
+          type: "income",
+          is_goal_withdrawal: true,
+        }),
+        "goal_withdrawal"
+      );
+
+      // 6. Normal earned income with sufficient metadata
+      assert.equal(
+        classifyTransactionIncomeSource(ordinaryTx, {
+          reversalTransactionIds: reversalTxIds,
+          goalWithdrawalTransactionIds: withdrawalTxIds,
+        }),
+        "earned_income"
+      );
+      assert.equal(
+        classifyTransactionIncomeSource({
+          id: String(ordinaryTx.id),
+          type: "income",
+          is_reversal_compensation: false,
+          is_goal_withdrawal: false,
+        }),
+        "earned_income"
+      );
+
+      // Non-income transactions return null
+      assert.equal(
+        classifyTransactionIncomeSource({ id: "99", type: "savings" }, reversalTxIds, withdrawalTxIds),
         null
       );
 
-      // Safe-to-Spend math stays exact (200,000 earned - 45,000 savings + 45,000 reversal comp = 200,000)
-      assert.equal(calculateTotals(txs).balance, 200000);
+      // 7. Mixed income summary reconciliation (including unclassified row & minor-unit precision)
+      const mixedSummary = summarizeIncomeClassification(
+        [
+          ...txs,
+          { id: "bad-id", type: "income", amount: 5000.55 },
+        ],
+        {
+          reversalTransactionIds: reversalTxIds,
+          goalWithdrawalTransactionIds: withdrawalTxIds,
+        }
+      );
+      assert.deepEqual(mixedSummary, {
+        ordinary_earned_income: 200000,
+        reversal_compensation_income: 45000,
+        goal_withdrawal_income: 10000,
+        unclassified_income: 5000.55,
+        total_income_cashflow: 260000.55,
+        earned_income_count: 1,
+        reversal_compensation_count: 1,
+        goal_withdrawal_count: 1,
+        unclassified_income_count: 1,
+      });
 
-      // Missing-table / missing-column SQLSTATE errors map cleanly to 503 readiness errors
+      // Omitted metadata in summarizeIncomeClassification puts unidentified income in unclassified_income, never ordinary_earned_income
+      const fallbackSummary = summarizeIncomeClassification(txs);
+      assert.equal(fallbackSummary.ordinary_earned_income, 0);
+      assert.equal(fallbackSummary.unclassified_income, 255000);
+      assert.equal(fallbackSummary.total_income_cashflow, 255000);
+      assert.equal(fallbackSummary.unclassified_income_count, 3);
+
+      // Safe-to-Spend math stays exact (200,000 - 45,000 + 45,000 - 30,000 + 10,000 = 180,000)
+      assert.equal(calculateTotals(txs).balance, 180000);
+    });
+
+    it("maps PostgreSQL 42P01 and 42703 SQLSTATE errors to 503 Stage4ServiceUnavailableError across all Stage 4 read methods", async () => {
+      for (const code of ["42P01", "42703"] as const) {
+        const schemaBrokenPool: DbPoolLike = {
+          query: async () => {
+            const err: any = new Error(`Simulated schema error ${code}`);
+            err.code = code;
+            throw err;
+          },
+          connect: async () => ({
+            query: async (sql: string) => {
+              const upper = sql.trim().toUpperCase();
+              if (upper === "BEGIN" || upper === "ROLLBACK") {
+                return { rows: [], rowCount: 0 };
+              }
+              const err: any = new Error(`Simulated schema error ${code}`);
+              err.code = code;
+              throw err;
+            },
+            release: () => {},
+          }),
+        };
+
+        const goalSvc = new SavingsGoalService(schemaBrokenPool);
+        const upcomingSvc = new UpcomingExpenseService(schemaBrokenPool);
+
+        const is503 = (err: any) =>
+          err instanceof Stage4ServiceUnavailableError &&
+          err.statusCode === 503 &&
+          err.errorCode === "stage4_schema_not_ready";
+
+        await assert.rejects(() => goalSvc.listGoals(1), is503);
+        await assert.rejects(() => goalSvc.getGoal(1, 1), is503);
+        await assert.rejects(() => goalSvc.getGoalsSummary(1), is503);
+        await assert.rejects(() => upcomingSvc.listUpcomingExpenses(1), is503);
+        await assert.rejects(() => upcomingSvc.getUpcomingExpense(1, 1), is503);
+        await assert.rejects(
+          () => upcomingSvc.getMonthlyCommitments(1, { monthKey: "2026-11" }),
+          is503
+        );
+        await assert.rejects(() => upcomingSvc.listRecurringRules(1), is503);
+        await assert.rejects(() => upcomingSvc.getRecurringRule(1, 1), is503);
+      }
+
       const missingTableErr = mapDatabaseErrorToStage4Error({ code: "42P01" });
       assert.ok(missingTableErr instanceof Stage4ServiceUnavailableError);
       assert.equal(missingTableErr?.statusCode, 503);

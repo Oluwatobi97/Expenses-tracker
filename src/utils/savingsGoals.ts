@@ -2,6 +2,7 @@ import {
   ContributionBalanceResult,
   ConvertedAmountResult,
   CurrencyGoalTotal,
+  IncomeClassificationSummary,
   SavingsGoal,
   SavingsGoalContribution,
   SavingsGoalContributionLedgerEntry,
@@ -11,10 +12,12 @@ import {
   SuggestedMonthlyContributionResult,
   SupportedCurrency,
   Transaction,
+  TransactionIncomeClassification,
   WithdrawalValidationResult,
 } from "../types/index.js";
 import { CurrencyRateOptions, resolveCurrencyRate } from "./budgetPlan.js";
 import { convertWithRate, fromMinorUnits, toMinorUnits } from "./financial.js";
+import { parsePositivePgInt4 } from "./validation.js";
 
 const CANONICAL_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
 
@@ -1030,72 +1033,186 @@ export function calculateGoalProgressWithReversals(
   return calculateGoalProgress(goal, folded.activeContributions);
 }
 
+export interface IncomeClassificationMetadataOptions {
+  reversalTransactionIds?: ReadonlySet<number> | ReadonlyArray<number>;
+  goalWithdrawalTransactionIds?: ReadonlySet<number> | ReadonlyArray<number>;
+}
+
+function isMetadataOptionsObject(
+  value: unknown
+): value is IncomeClassificationMetadataOptions {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    !(value instanceof Set)
+  );
+}
+
+function normalizeTransactionIdLookup(
+  raw: ReadonlySet<number> | ReadonlyArray<number> | undefined
+): ReadonlySet<number> | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const set = new Set<number>();
+  const iter = Array.isArray(raw) ? raw : Array.from(raw);
+  for (const id of iter) {
+    const parsed = parsePositivePgInt4(id);
+    if (parsed !== null) {
+      set.add(parsed);
+    }
+  }
+  return set;
+}
+
 /**
- * Classify a transaction's income source so reporting can distinguish Stage 4
- * savings-goal deposit reversal compensations from ordinary earned income without
- * altering Stage 1-3 Safe-to-Spend math.
+ * Classify a transaction's income source explicitly into:
+ * - "reversal_compensation" (Stage 4 deposit reversal compensating income)
+ * - "goal_withdrawal" (Stage 4 cash-flow-linked savings goal withdrawal)
+ * - "earned_income" (only when sufficient metadata confirms it is neither Stage 4 inflow)
+ * - "unclassified" (when metadata is missing, unavailable, incomplete, conflicting, or tx id is invalid)
+ *
+ * Returns null for non-income transactions without altering Stage 1-3 Safe-to-Spend math.
  */
 export function classifyTransactionIncomeSource(
   tx: Pick<
     Partial<Transaction>,
-    "id" | "type" | "is_reversal_compensation" | "income_classification"
+    | "id"
+    | "type"
+    | "is_reversal_compensation"
+    | "is_goal_withdrawal"
+    | "income_classification"
   >,
-  reversalTransactionIds?: ReadonlySet<number> | ReadonlyArray<number>
-): "earned_income" | "reversal_compensation" | null {
+  metadataOrReversalIds?:
+    | IncomeClassificationMetadataOptions
+    | ReadonlySet<number>
+    | ReadonlyArray<number>,
+  goalWithdrawalTransactionIds?: ReadonlySet<number> | ReadonlyArray<number>
+): TransactionIncomeClassification | null {
   if (!tx || tx.type !== "income") {
     return null;
   }
 
-  if (
+  let reversalInput: ReadonlySet<number> | ReadonlyArray<number> | undefined;
+  let withdrawalInput: ReadonlySet<number> | ReadonlyArray<number> | undefined;
+
+  if (isMetadataOptionsObject(metadataOrReversalIds)) {
+    reversalInput = metadataOrReversalIds.reversalTransactionIds;
+    withdrawalInput = metadataOrReversalIds.goalWithdrawalTransactionIds;
+  } else {
+    reversalInput = metadataOrReversalIds;
+    withdrawalInput = goalWithdrawalTransactionIds;
+  }
+
+  const reversalSet = normalizeTransactionIdLookup(reversalInput);
+  const withdrawalSet = normalizeTransactionIdLookup(withdrawalInput);
+  const idNum = parsePositivePgInt4(tx.id);
+
+  const explicitReversal =
     tx.is_reversal_compensation === true ||
-    tx.income_classification === "reversal_compensation"
-  ) {
+    tx.income_classification === "reversal_compensation";
+  const explicitWithdrawal =
+    tx.is_goal_withdrawal === true ||
+    tx.income_classification === "goal_withdrawal";
+
+  const matchedReversalById =
+    idNum !== null && reversalSet !== undefined && reversalSet.has(idNum);
+  const matchedWithdrawalById =
+    idNum !== null && withdrawalSet !== undefined && withdrawalSet.has(idNum);
+
+  const isReversal = explicitReversal || matchedReversalById;
+  const isWithdrawal = explicitWithdrawal || matchedWithdrawalById;
+
+  if (isReversal && isWithdrawal) {
+    return "unclassified";
+  }
+  if (isReversal) {
     return "reversal_compensation";
   }
-
-  if (reversalTransactionIds) {
-    const idNum = Number(tx.id);
-    if (Number.isInteger(idNum) && idNum > 0) {
-      if (Array.isArray(reversalTransactionIds)) {
-        if (reversalTransactionIds.includes(idNum)) {
-          return "reversal_compensation";
-        }
-      } else if ((reversalTransactionIds as ReadonlySet<number>).has(idNum)) {
-        return "reversal_compensation";
-      }
-    }
+  if (isWithdrawal) {
+    return "goal_withdrawal";
   }
 
-  return "earned_income";
+  if (
+    tx.income_classification === "unclassified" ||
+    tx.is_reversal_compensation === null ||
+    tx.is_goal_withdrawal === null
+  ) {
+    return "unclassified";
+  }
+
+  // Never classify as earned_income when transaction ID is missing or invalid
+  if (idNum === null) {
+    return "unclassified";
+  }
+
+  const knownNotReversal =
+    (reversalSet !== undefined && !reversalSet.has(idNum)) ||
+    tx.is_reversal_compensation === false;
+  const knownNotWithdrawal =
+    (withdrawalSet !== undefined && !withdrawalSet.has(idNum)) ||
+    tx.is_goal_withdrawal === false;
+
+  if (knownNotReversal && knownNotWithdrawal) {
+    return "earned_income";
+  }
+
+  return "unclassified";
 }
 
 /**
- * Aggregate income transactions separately into ordinary earned income and
- * Stage 4 reversal compensation income using minor-unit integer arithmetic.
+ * Aggregate income transactions into ordinary earned income, Stage 4 reversal
+ * compensation, linked goal withdrawals, and unclassified income using minor-unit integer arithmetic.
  */
 export function summarizeIncomeClassification(
   transactions: ReadonlyArray<
     Pick<
       Partial<Transaction>,
-      "id" | "type" | "amount" | "is_reversal_compensation" | "income_classification"
+      | "id"
+      | "type"
+      | "amount"
+      | "is_reversal_compensation"
+      | "is_goal_withdrawal"
+      | "income_classification"
     >
   >,
-  reversalTransactionIds?: ReadonlySet<number> | ReadonlyArray<number>
-): {
-  ordinary_earned_income: number;
-  reversal_compensation_income: number;
-  total_income_cashflow: number;
-  earned_income_count: number;
-  reversal_compensation_count: number;
-} {
-  const revIdSet = Array.isArray(reversalTransactionIds)
-    ? new Set(reversalTransactionIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0))
-    : reversalTransactionIds;
+  metadataOrReversalIds?:
+    | IncomeClassificationMetadataOptions
+    | ReadonlySet<number>
+    | ReadonlyArray<number>,
+  goalWithdrawalTransactionIds?: ReadonlySet<number> | ReadonlyArray<number>
+): IncomeClassificationSummary {
+  let metadataArg:
+    | IncomeClassificationMetadataOptions
+    | undefined;
+
+  if (isMetadataOptionsObject(metadataOrReversalIds)) {
+    metadataArg = {
+      reversalTransactionIds: normalizeTransactionIdLookup(
+        metadataOrReversalIds.reversalTransactionIds
+      ),
+      goalWithdrawalTransactionIds: normalizeTransactionIdLookup(
+        metadataOrReversalIds.goalWithdrawalTransactionIds
+      ),
+    };
+  } else {
+    metadataArg = {
+      reversalTransactionIds: normalizeTransactionIdLookup(metadataOrReversalIds),
+      goalWithdrawalTransactionIds: normalizeTransactionIdLookup(
+        goalWithdrawalTransactionIds
+      ),
+    };
+  }
 
   let earnedMinor = 0;
   let reversalMinor = 0;
+  let withdrawalMinor = 0;
+  let unclassifiedMinor = 0;
   let earnedCount = 0;
   let reversalCount = 0;
+  let withdrawalCount = 0;
+  let unclassifiedCount = 0;
 
   if (Array.isArray(transactions)) {
     for (const tx of transactions) {
@@ -1111,13 +1228,19 @@ export function summarizeIncomeClassification(
         continue;
       }
 
-      const classification = classifyTransactionIncomeSource(tx, revIdSet);
+      const classification = classifyTransactionIncomeSource(tx, metadataArg);
       if (classification === "reversal_compensation") {
         reversalMinor += amtMinor;
         reversalCount += 1;
-      } else {
+      } else if (classification === "goal_withdrawal") {
+        withdrawalMinor += amtMinor;
+        withdrawalCount += 1;
+      } else if (classification === "earned_income") {
         earnedMinor += amtMinor;
         earnedCount += 1;
+      } else {
+        unclassifiedMinor += amtMinor;
+        unclassifiedCount += 1;
       }
     }
   }
@@ -1125,9 +1248,15 @@ export function summarizeIncomeClassification(
   return {
     ordinary_earned_income: fromMinorUnits(earnedMinor),
     reversal_compensation_income: fromMinorUnits(reversalMinor),
-    total_income_cashflow: fromMinorUnits(earnedMinor + reversalMinor),
+    goal_withdrawal_income: fromMinorUnits(withdrawalMinor),
+    unclassified_income: fromMinorUnits(unclassifiedMinor),
+    total_income_cashflow: fromMinorUnits(
+      earnedMinor + reversalMinor + withdrawalMinor + unclassifiedMinor
+    ),
     earned_income_count: earnedCount,
     reversal_compensation_count: reversalCount,
+    goal_withdrawal_count: withdrawalCount,
+    unclassified_income_count: unclassifiedCount,
   };
 }
 

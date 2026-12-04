@@ -128,18 +128,26 @@ export class UpcomingExpenseService {
       recurrenceRuleId?: number;
     } = {}
   ): Promise<UpcomingExpense[]> {
-    return listUpcomingExpensesByUser(this.db, userId, filters);
+    try {
+      return await listUpcomingExpensesByUser(this.db, userId, filters);
+    } catch (err) {
+      rethrowStage4Error(err);
+    }
   }
 
   async getUpcomingExpense(
     userId: number,
     expenseId: number
   ): Promise<UpcomingExpense> {
-    const expense = await findUpcomingExpenseById(this.db, userId, expenseId);
-    if (!expense) {
-      throw new Stage4NotFoundError("Upcoming expense not found");
+    try {
+      const expense = await findUpcomingExpenseById(this.db, userId, expenseId);
+      if (!expense) {
+        throw new Stage4NotFoundError("Upcoming expense not found");
+      }
+      return expense;
+    } catch (err) {
+      rethrowStage4Error(err);
     }
-    return expense;
   }
 
   async getMonthlyCommitments(
@@ -151,8 +159,12 @@ export class UpcomingExpenseService {
       displayCurrency?: SupportedCurrency;
     }
   ): Promise<MonthlyCommitmentsSummary> {
-    const expenses = await listUpcomingExpensesByUser(this.db, userId);
-    return calculateMonthlyCommitments(expenses, params);
+    try {
+      const expenses = await listUpcomingExpensesByUser(this.db, userId);
+      return calculateMonthlyCommitments(expenses, params);
+    } catch (err) {
+      rethrowStage4Error(err);
+    }
   }
 
   async updateUpcomingExpense(
@@ -808,19 +820,27 @@ export class UpcomingExpenseService {
     userId: number,
     filters: { isActive?: boolean } = {}
   ): Promise<RecurringExpenseRule[]> {
-    return listRecurringRulesByUser(this.db, userId, filters);
+    try {
+      return await listRecurringRulesByUser(this.db, userId, filters);
+    } catch (err) {
+      rethrowStage4Error(err);
+    }
   }
 
   async getRecurringRule(
     userId: number,
     ruleId: number
   ): Promise<{ rule: RecurringExpenseRule; occurrences: UpcomingExpense[] }> {
-    const rule = await findRecurringRuleById(this.db, userId, ruleId);
-    if (!rule) {
-      throw new Stage4NotFoundError("Recurring expense rule not found");
+    try {
+      const rule = await findRecurringRuleById(this.db, userId, ruleId);
+      if (!rule) {
+        throw new Stage4NotFoundError("Recurring expense rule not found");
+      }
+      const occurrences = await listOccurrencesByRule(this.db, userId, ruleId);
+      return { rule, occurrences };
+    } catch (err) {
+      rethrowStage4Error(err);
     }
-    const occurrences = await listOccurrencesByRule(this.db, userId, ruleId);
-    return { rule, occurrences };
   }
 
   /**

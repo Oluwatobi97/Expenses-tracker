@@ -74,6 +74,8 @@ export interface SchemaVerificationResult {
     hasUniqueReversalTxConstraint: boolean;
     hasCompositeFkToTransactions: boolean;
     fkOnDeleteRestrict: boolean;
+    hasConsistencyCheckConstraint: boolean;
+    hasReversalTxIndex: boolean;
   };
   readyForStage4: boolean;
 }
@@ -545,6 +547,8 @@ export async function verifyDatabaseSchema(
     hasUniqueReversalTxConstraint: false,
     hasCompositeFkToTransactions: false,
     fkOnDeleteRestrict: false,
+    hasConsistencyCheckConstraint: false,
+    hasReversalTxIndex: false,
   };
   let reversalTransactionLinksReady = false;
 
@@ -580,6 +584,7 @@ export async function verifyDatabaseSchema(
               c.confdeltype,
               c.condeferrable,
               c.condeferred,
+              pg_get_constraintdef(c.oid) AS definition,
               rn.nspname AS referenced_schema,
               rc.relname AS referenced_table,
               (
@@ -599,7 +604,7 @@ export async function verifyDatabaseSchema(
        LEFT JOIN pg_class rc ON rc.oid = c.confrelid
        LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace
        WHERE c.conrelid = 'public.savings_goal_contributions'::regclass
-         AND c.contype IN ('f', 'u')
+         AND c.contype IN ('f', 'u', 'c')
          AND NOT c.condeferrable
          AND NOT c.condeferred
        ORDER BY c.conname`
@@ -609,7 +614,9 @@ export async function verifyDatabaseSchema(
       if (row.condeferrable === true || row.condeferred === true) {
         continue;
       }
+      const conname = String(row.conname ?? "");
       const contype = String(row.contype);
+      const definition = String(row.definition ?? "");
       const localCols = normalizePgNameArray(row.local_columns);
       const refCols = normalizePgNameArray(row.referenced_columns);
       const refSchema =
@@ -647,13 +654,46 @@ export async function verifyDatabaseSchema(
           reversalTransactionLinks.fkOnDeleteRestrict = true;
         }
       }
+
+      if (
+        contype === "c" &&
+        conname === "chk_goal_contrib_reversal_tx_consistency" &&
+        /reversal_transaction_id/i.test(definition) &&
+        /reversal_tx_type/i.test(definition) &&
+        /deposit/i.test(definition) &&
+        /income/i.test(definition) &&
+        /withdrawal/i.test(definition) &&
+        /savings/i.test(definition)
+      ) {
+        reversalTransactionLinks.hasConsistencyCheckConstraint = true;
+      }
     }
+
+    const revIdxRes = await client.query(
+      `SELECT indexname, indexdef
+       FROM pg_indexes
+       WHERE schemaname = 'public'
+         AND tablename = 'savings_goal_contributions'
+         AND indexname = 'idx_goal_contributions_reversal_tx'`
+    );
+    reversalTransactionLinks.hasReversalTxIndex = revIdxRes.rows.some((r) => {
+      const idxName = String(r.indexname ?? "");
+      const idxDef = String(r.indexdef ?? "");
+      return (
+        idxName === "idx_goal_contributions_reversal_tx" &&
+        (!idxDef ||
+          (/reversal_transaction_id/i.test(idxDef) &&
+            /WHERE\s+\(?reversal_transaction_id\s+IS\s+NOT\s+NULL\)?/i.test(idxDef)))
+      );
+    });
 
     reversalTransactionLinksReady =
       reversalTransactionLinks.columnsExist &&
       reversalTransactionLinks.hasUniqueReversalTxConstraint &&
       reversalTransactionLinks.hasCompositeFkToTransactions &&
       reversalTransactionLinks.fkOnDeleteRestrict &&
+      reversalTransactionLinks.hasConsistencyCheckConstraint &&
+      reversalTransactionLinks.hasReversalTxIndex &&
       transactionsOwnership.hasIdUserTypeUnique;
   }
 

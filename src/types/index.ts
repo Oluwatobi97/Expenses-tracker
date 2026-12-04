@@ -22,14 +22,20 @@ export const defaultCategories: Category[] = [
 
 export type TransactionIncomeClassification =
   | "earned_income"
-  | "reversal_compensation";
+  | "reversal_compensation"
+  | "goal_withdrawal"
+  | "unclassified";
 
 export interface IncomeClassificationSummary {
   ordinary_earned_income: number;
   reversal_compensation_income: number;
+  goal_withdrawal_income: number;
+  unclassified_income: number;
   total_income_cashflow: number;
   earned_income_count: number;
   reversal_compensation_count: number;
+  goal_withdrawal_count: number;
+  unclassified_income_count: number;
 }
 
 export interface Transaction {
@@ -42,9 +48,12 @@ export interface Transaction {
   description: string;
   created_at: string;
   updated_at: string;
-  is_reversal_compensation?: boolean;
+  is_reversal_compensation?: boolean | null;
+  is_goal_withdrawal?: boolean | null;
   reversal_contribution_id?: number | null;
+  withdrawal_contribution_id?: number | null;
   reversed_goal_id?: number | null;
+  withdrawal_goal_id?: number | null;
   income_classification?: TransactionIncomeClassification | null;
 }
 

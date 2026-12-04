@@ -485,3 +485,19 @@ export async function listReversalTransactionIdsByUser(
     .filter((id) => Number.isInteger(id) && id > 0);
 }
 
+export async function listGoalWithdrawalTransactionIdsByUser(
+  client: DbQueryClient,
+  userId: number
+): Promise<number[]> {
+  const result = await client.query(
+    `SELECT linked_transaction_id
+     FROM savings_goal_contributions
+     WHERE user_id = $1
+       AND entry_type = 'withdrawal'
+       AND linked_transaction_id IS NOT NULL`,
+    [userId]
+  );
+  return result.rows
+    .map((r) => Number(r.linked_transaction_id))
+    .filter((id) => Number.isInteger(id) && id > 0);
+}

@@ -4,6 +4,8 @@ import {
   RecurrenceFrequency,
   RecurrenceNextDateResult,
   RecurringExpenseRule,
+  RecurringSettlementResult,
+  SettleRecurringOccurrenceInput,
   UpcomingExpense,
   UpcomingExpenseDisplayState,
   UpcomingExpenseDueStatusResult,
@@ -22,6 +24,7 @@ const CANONICAL_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
 const VALID_STATUSES: ReadonlySet<string> = new Set([
   "pending",
   "paid",
+  "skipped",
   "cancelled",
 ]);
 const VALID_FREQUENCIES: ReadonlySet<string> = new Set([
@@ -142,6 +145,22 @@ function normalizeCurrencyCode(currency: unknown): string {
   return currency.trim().toUpperCase();
 }
 
+function parseStrictNumber(value: unknown): number | null {
+  if (
+    typeof value === "boolean" ||
+    value === null ||
+    value === undefined ||
+    (typeof value === "string" && value.trim() === "")
+  ) {
+    return null;
+  }
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) {
+    return null;
+  }
+  return numeric;
+}
+
 /**
  * Compute display urgency state from stored status, canonical due_date, and canonical referenceDate.
  * Paid and cancelled states always take precedence over date-based urgency.
@@ -192,6 +211,20 @@ export function calculateUpcomingExpenseDueStatus(
     return {
       available: true,
       display_state: "paid",
+      days_until_due: daysUntilDue,
+      is_overdue: false,
+      is_due_today: false,
+      is_due_soon: false,
+      due_date: parsedDue.key,
+      reference_date: parsedRef.key,
+      unavailable_reason: null,
+    };
+  }
+
+  if (status === "skipped") {
+    return {
+      available: true,
+      display_state: "skipped",
       days_until_due: daysUntilDue,
       is_overdue: false,
       is_due_today: false,
@@ -283,7 +316,39 @@ export function calculateMonthlyCommitments(
 
   const monthKey = params.monthKey.trim();
   let parsedRef: ParsedCalendarDateParts | null = null;
-  if (params.referenceDate !== undefined) {
+  if (includeOverdue) {
+    if (params.referenceDate === undefined || params.referenceDate === null) {
+      return {
+        available: false,
+        month_key: monthKey,
+        include_overdue: includeOverdue,
+        totals_by_currency: [],
+        has_multiple_currencies: false,
+        display_currency: displayCurrency,
+        converted_total_amount: null,
+        conversion_unavailable: false,
+        conversion_unavailable_reason: null,
+        excluded_invalid_date_count: 0,
+        unavailable_reason: "invalid_reference_date",
+      };
+    }
+    parsedRef = parseStrictCanonicalDate(params.referenceDate);
+    if (!parsedRef) {
+      return {
+        available: false,
+        month_key: monthKey,
+        include_overdue: includeOverdue,
+        totals_by_currency: [],
+        has_multiple_currencies: false,
+        display_currency: displayCurrency,
+        converted_total_amount: null,
+        conversion_unavailable: false,
+        conversion_unavailable_reason: null,
+        excluded_invalid_date_count: 0,
+        unavailable_reason: "invalid_reference_date",
+      };
+    }
+  } else if (params.referenceDate !== undefined) {
     parsedRef = parseStrictCanonicalDate(params.referenceDate);
     if (!parsedRef) {
       return {
@@ -327,9 +392,12 @@ export function calculateMonthlyCommitments(
       continue;
     }
 
-    const rawAmount = Number(expense.amount);
+    const rawAmount = parseStrictNumber(expense.amount);
+    if (rawAmount === null || rawAmount <= 0) {
+      continue;
+    }
     const amountMinor = toMinorUnits(rawAmount);
-    if (!Number.isFinite(rawAmount) || amountMinor <= 0) {
+    if (amountMinor <= 0) {
       continue;
     }
 
@@ -342,8 +410,9 @@ export function calculateMonthlyCommitments(
     const isCurrentMonth = dueMonthKey === monthKey;
     const isPriorMonthOverdue =
       includeOverdue &&
+      parsedRef !== null &&
       dueMonthKey < monthKey &&
-      (parsedRef === null || parsedDue.key < parsedRef.key);
+      parsedDue.key < parsedRef.key;
 
     if (!isCurrentMonth && !isPriorMonthOverdue) {
       continue;
@@ -482,8 +551,12 @@ export function calculateNextRecurrenceDate(
     return makeUnavailable("invalid_frequency");
   }
 
-  const intervalCount = Number(rule.interval_count);
-  if (!Number.isInteger(intervalCount) || intervalCount < 1) {
+  const intervalCount = parseStrictNumber(rule.interval_count);
+  if (
+    intervalCount === null ||
+    !Number.isInteger(intervalCount) ||
+    intervalCount < 1
+  ) {
     return makeUnavailable("invalid_interval_count");
   }
 
@@ -520,14 +593,16 @@ export function calculateNextRecurrenceDate(
   } else {
     const rawAnchor = rule.anchor_day;
     if (rawAnchor !== null && rawAnchor !== undefined) {
+      const parsedAnchor = parseStrictNumber(rawAnchor);
       if (
-        !Number.isInteger(Number(rawAnchor)) ||
-        Number(rawAnchor) < 1 ||
-        Number(rawAnchor) > 31
+        parsedAnchor === null ||
+        !Number.isInteger(parsedAnchor) ||
+        parsedAnchor < 1 ||
+        parsedAnchor > 31
       ) {
         return makeUnavailable("invalid_anchor_day");
       }
-      anchorDayUsed = Number(rawAnchor);
+      anchorDayUsed = parsedAnchor;
     } else {
       anchorDayUsed = parsedCurrent.day;
     }
@@ -572,7 +647,8 @@ export function calculateNextRecurrenceDate(
 
 /**
  * Generate a bounded sequence of upcoming recurrence dates starting from `rule.next_due_date`
- * while preserving `anchor_day` across every step.
+ * while preserving the initial `anchor_day` (explicit or derived from `rule.next_due_date`)
+ * across every step without mutating `rule`.
  */
 export function generateRecurrenceSchedule(
   rule: RecurrenceCalculationInput,
@@ -582,6 +658,21 @@ export function generateRecurrenceSchedule(
     return [];
   }
   if (!rule || rule.is_active === false) {
+    return [];
+  }
+  if (
+    typeof rule.frequency !== "string" ||
+    !VALID_FREQUENCIES.has(rule.frequency)
+  ) {
+    return [];
+  }
+
+  const intervalCount = parseStrictNumber(rule.interval_count);
+  if (
+    intervalCount === null ||
+    !Number.isInteger(intervalCount) ||
+    intervalCount < 1
+  ) {
     return [];
   }
 
@@ -602,11 +693,34 @@ export function generateRecurrenceSchedule(
     return [];
   }
 
+  const isCalendarMonthFrequency =
+    rule.frequency === "monthly" ||
+    rule.frequency === "quarterly" ||
+    rule.frequency === "yearly";
+
+  let effectiveRule: RecurrenceCalculationInput = rule;
+  if (isCalendarMonthFrequency) {
+    if (rule.anchor_day !== null && rule.anchor_day !== undefined) {
+      const parsedAnchor = parseStrictNumber(rule.anchor_day);
+      if (
+        parsedAnchor === null ||
+        !Number.isInteger(parsedAnchor) ||
+        parsedAnchor < 1 ||
+        parsedAnchor > 31
+      ) {
+        return [];
+      }
+      effectiveRule = { ...rule, anchor_day: parsedAnchor };
+    } else {
+      effectiveRule = { ...rule, anchor_day: first.day };
+    }
+  }
+
   const schedule: string[] = [first.key];
   let cursor = first.key;
 
   for (let i = 1; i < maxOccurrences; i += 1) {
-    const next = calculateNextRecurrenceDate(rule, cursor);
+    const next = calculateNextRecurrenceDate(effectiveRule, cursor);
     if (!next.available || !next.next_due_date) {
       break;
     }
@@ -616,3 +730,138 @@ export function generateRecurrenceSchedule(
 
   return schedule;
 }
+
+/**
+ * Pure domain transition for settling (paying or skipping) a recurring upcoming expense occurrence.
+ * - Skipping settles the occurrence without creating a financial transaction or altering Safe-to-Spend.
+ * - Advancing past `rule.end_date` marks `updated_rule.is_active = false`, keeps `next_due_date <= end_date`,
+ *   preserves the settled occurrence, and suppresses generating another occurrence.
+ */
+export function settleRecurringExpenseOccurrence(
+  rule: RecurringExpenseRule,
+  occurrence: UpcomingExpense,
+  input: SettleRecurringOccurrenceInput
+): RecurringSettlementResult {
+  const makeUnavailable = (
+    reason: NonNullable<RecurringSettlementResult["unavailable_reason"]>
+  ): RecurringSettlementResult => ({
+    available: false,
+    action: null,
+    settled_occurrence: null,
+    updated_rule: null,
+    reached_end_date: false,
+    should_generate_next_occurrence: false,
+    next_occurrence_due_date: null,
+    creates_financial_transaction: false,
+    affects_safe_to_spend: false,
+    unavailable_reason: reason,
+  });
+
+  if (!rule || typeof rule !== "object") {
+    return makeUnavailable("invalid_rule");
+  }
+  if (rule.is_active !== true) {
+    return makeUnavailable("inactive_rule");
+  }
+  if (!occurrence || typeof occurrence !== "object") {
+    return makeUnavailable("invalid_occurrence");
+  }
+  if (
+    occurrence.recurrence_rule_id === null ||
+    occurrence.recurrence_rule_id !== rule.id ||
+    occurrence.user_id !== rule.user_id
+  ) {
+    return makeUnavailable("rule_occurrence_mismatch");
+  }
+  if (occurrence.status !== "pending") {
+    return makeUnavailable("occurrence_already_settled");
+  }
+  if (!input || (input.action !== "paid" && input.action !== "skipped")) {
+    return makeUnavailable("invalid_action");
+  }
+
+  const parsedOccurrenceDue = parseStrictCanonicalDate(occurrence.due_date);
+  if (!parsedOccurrenceDue) {
+    return makeUnavailable("invalid_current_date");
+  }
+
+  let linkedTransactionId: number | null = null;
+  let paidAt: string | null = null;
+
+  if (input.action === "paid") {
+    const txId = parseStrictNumber(input.linked_transaction_id);
+    if (txId === null || !Number.isInteger(txId) || txId <= 0) {
+      return makeUnavailable("missing_linked_transaction");
+    }
+    if (typeof input.paid_at !== "string" || input.paid_at.trim().length === 0) {
+      return makeUnavailable("invalid_paid_at");
+    }
+    linkedTransactionId = txId;
+    paidAt = input.paid_at.trim();
+  } else {
+    if (
+      (input.linked_transaction_id !== undefined &&
+        input.linked_transaction_id !== null) ||
+      (input.paid_at !== undefined && input.paid_at !== null)
+    ) {
+      return makeUnavailable("unexpected_linked_transaction");
+    }
+  }
+
+  const next = calculateNextRecurrenceDate(rule, parsedOccurrenceDue.key);
+  if (
+    !next.available &&
+    next.unavailable_reason !== "exceeds_end_date" &&
+    next.unavailable_reason !== "past_end_date"
+  ) {
+    return makeUnavailable(next.unavailable_reason ?? "invalid_current_date");
+  }
+
+  const settledOccurrence: UpcomingExpense = {
+    ...occurrence,
+    due_date: parsedOccurrenceDue.key,
+    status: input.action,
+    linked_transaction_id: linkedTransactionId,
+    paid_at: paidAt,
+  };
+
+  if (!next.available || !next.next_due_date) {
+    const updatedRule: RecurringExpenseRule = {
+      ...rule,
+      is_active: false,
+      next_due_date: parsedOccurrenceDue.key,
+    };
+    return {
+      available: true,
+      action: input.action,
+      settled_occurrence: settledOccurrence,
+      updated_rule: updatedRule,
+      reached_end_date: true,
+      should_generate_next_occurrence: false,
+      next_occurrence_due_date: null,
+      creates_financial_transaction: input.action === "paid",
+      affects_safe_to_spend: input.action === "paid",
+      unavailable_reason: null,
+    };
+  }
+
+  const updatedRule: RecurringExpenseRule = {
+    ...rule,
+    is_active: true,
+    next_due_date: next.next_due_date,
+  };
+
+  return {
+    available: true,
+    action: input.action,
+    settled_occurrence: settledOccurrence,
+    updated_rule: updatedRule,
+    reached_end_date: false,
+    should_generate_next_occurrence: true,
+    next_occurrence_due_date: next.next_due_date,
+    creates_financial_transaction: input.action === "paid",
+    affects_safe_to_spend: input.action === "paid",
+    unavailable_reason: null,
+  };
+}
+

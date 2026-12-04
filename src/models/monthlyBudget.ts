@@ -1,5 +1,15 @@
 import pool from "../config/db.config.js";
 import { defaultCategories } from "../types/index.js";
+import { MAX_PG_INT4 } from "../utils/fxConversion.js";
+
+function isPositivePgInt4(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 1 &&
+    value <= MAX_PG_INT4
+  );
+}
 
 export interface MonthlyBudget {
   id: number;
@@ -110,7 +120,7 @@ export async function getMonthlyBudgets(
   user_id: number,
   month_key: string
 ): Promise<MonthlyBudget[]> {
-  if (!Number.isInteger(user_id) || user_id <= 0 || !validateMonthKey(month_key)) {
+  if (!isPositivePgInt4(user_id) || !validateMonthKey(month_key)) {
     throw new Error("Invalid user ID or month key");
   }
 
@@ -132,7 +142,7 @@ export async function createMonthlyBudget(
   user_id: number,
   data: CreateMonthlyBudgetRequest
 ): Promise<MonthlyBudget> {
-  if (!Number.isInteger(user_id) || user_id <= 0) {
+  if (!isPositivePgInt4(user_id)) {
     throw new Error("Invalid user ID");
   }
   if (!validateMonthKey(data?.month_key)) {
@@ -198,10 +208,10 @@ export async function updateMonthlyBudget(
   budget_id: number,
   data: UpdateMonthlyBudgetRequest
 ): Promise<MonthlyBudget | null> {
-  if (!Number.isInteger(user_id) || user_id <= 0) {
+  if (!isPositivePgInt4(user_id)) {
     throw new Error("Invalid user ID");
   }
-  if (!Number.isInteger(budget_id) || budget_id <= 0) {
+  if (!isPositivePgInt4(budget_id)) {
     throw new Error("Invalid budget ID");
   }
 
@@ -259,12 +269,7 @@ export async function deleteMonthlyBudget(
   user_id: number,
   budget_id: number
 ): Promise<boolean> {
-  if (
-    !Number.isInteger(user_id) ||
-    user_id <= 0 ||
-    !Number.isInteger(budget_id) ||
-    budget_id <= 0
-  ) {
+  if (!isPositivePgInt4(user_id) || !isPositivePgInt4(budget_id)) {
     return false;
   }
 

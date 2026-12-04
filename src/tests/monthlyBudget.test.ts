@@ -138,4 +138,34 @@ describe("monthly budget model validation and persistence", () => {
     const afterDelete = await getMonthlyBudgets(1, "2026-11");
     assert.equal(afterDelete.length, 0);
   });
+
+  it("enforces PostgreSQL INT4 positive bounds (1..2147483647) before DB queries", async () => {
+    const outOfRangeId = 2147483648;
+    await assert.rejects(() => getMonthlyBudgets(outOfRangeId, "2026-11"), /Invalid user ID/i);
+    await assert.rejects(() => getMonthlyBudgets(0, "2026-11"), /Invalid user ID/i);
+    await assert.rejects(
+      () =>
+        createMonthlyBudget(outOfRangeId, {
+          month_key: "2026-11",
+          category: "Food",
+          planned_amount: 1000,
+        }),
+      /Invalid user ID/i
+    );
+    await assert.rejects(
+      () => updateMonthlyBudget(1, outOfRangeId, { planned_amount: 1000 }),
+      /Invalid budget ID/i
+    );
+    await assert.rejects(
+      () => updateMonthlyBudget(outOfRangeId, 1, { planned_amount: 1000 }),
+      /Invalid user ID/i
+    );
+    assert.equal(await deleteMonthlyBudget(1, outOfRangeId), false);
+    assert.equal(await deleteMonthlyBudget(outOfRangeId, 1), false);
+
+    // Valid MAX_PG_INT4 boundary (2147483647) passes validation and executes cleanly
+    assert.deepEqual(await getMonthlyBudgets(2147483647, "2026-11"), []);
+    assert.equal(await updateMonthlyBudget(1, 2147483647, { planned_amount: 500 }), null);
+    assert.equal(await deleteMonthlyBudget(1, 2147483647), false);
+  });
 });

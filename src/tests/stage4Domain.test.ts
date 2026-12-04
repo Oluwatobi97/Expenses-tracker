@@ -23,6 +23,7 @@ import {
   calculateUpcomingExpenseDueStatus,
   generateRecurrenceSchedule,
   parseStrictCanonicalDate,
+  settleRecurringExpenseOccurrence,
 } from "../utils/upcomingExpenses.js";
 
 function makeGoal(
@@ -228,6 +229,111 @@ describe("Stage 4 Domain — Savings Goals", () => {
       assert.equal(progress.is_archived, true);
       assert.equal(progress.available, true);
     });
+
+    it("rejects malformed contribution ledger entries with invalid_ledger and propagates to progress", () => {
+      const negativeEntry = [
+        makeContribution({ id: 1, goal_id: 1, entry_type: "deposit", amount: -50 }),
+      ];
+      const negRes = calculateContributionBalance(negativeEntry, 1);
+      assert.equal(negRes.available, false);
+      assert.equal(negRes.unavailable_reason, "invalid_ledger");
+
+      const nanEntry = [
+        makeContribution({
+          id: 2,
+          goal_id: 1,
+          entry_type: "deposit",
+          amount: "abc" as unknown as number,
+        }),
+      ];
+      assert.equal(
+        calculateContributionBalance(nanEntry, 1).unavailable_reason,
+        "invalid_ledger"
+      );
+
+      const blankStringEntry = [
+        makeContribution({
+          id: 3,
+          goal_id: 1,
+          entry_type: "deposit",
+          amount: "   " as unknown as number,
+        }),
+      ];
+      assert.equal(
+        calculateContributionBalance(blankStringEntry, 1).unavailable_reason,
+        "invalid_ledger"
+      );
+
+      const unknownTypeEntry = [
+        makeContribution({
+          id: 4,
+          goal_id: 1,
+          entry_type: "bonus" as unknown as SavingsGoalContribution["entry_type"],
+          amount: 100,
+        }),
+      ];
+      assert.equal(
+        calculateContributionBalance(unknownTypeEntry, 1).unavailable_reason,
+        "invalid_ledger"
+      );
+
+      const subCentEntry = [
+        makeContribution({ id: 5, goal_id: 1, entry_type: "deposit", amount: 0.001 }),
+      ];
+      assert.equal(
+        calculateContributionBalance(subCentEntry, 1).unavailable_reason,
+        "invalid_ledger"
+      );
+
+      const goal = makeGoal({ id: 1, target_amount: 1000 });
+      const progress = calculateGoalProgress(goal, negativeEntry);
+      assert.equal(progress.available, false);
+      assert.equal(progress.unavailable_reason, "invalid_ledger");
+      assert.equal(progress.progress_percentage, null);
+    });
+
+    it("enforces strict goal_id matching so entries missing goal_id are excluded when goalId is provided", () => {
+      const entries: Partial<SavingsGoalContribution>[] = [
+        { id: 1, entry_type: "deposit", amount: 500 },
+        { id: 2, goal_id: 1, entry_type: "deposit", amount: 250 },
+        { id: 3, goal_id: 2, entry_type: "deposit", amount: 900 },
+      ];
+      const balance = calculateContributionBalance(entries, 1);
+      assert.equal(balance.available, true);
+      assert.equal(balance.current_amount, 250);
+      assert.equal(balance.contribution_count, 1);
+    });
+
+    it("rejects invalid target_amount and blank/unsupported goal currencies cleanly", () => {
+      const zeroTarget = calculateGoalProgress(
+        makeGoal({ id: 1, target_amount: 0 }),
+        []
+      );
+      assert.equal(zeroTarget.available, false);
+      assert.equal(zeroTarget.unavailable_reason, "invalid_target_amount");
+
+      const negTarget = calculateGoalProgress(
+        makeGoal({ id: 2, target_amount: -250 }),
+        []
+      );
+      assert.equal(negTarget.available, false);
+      assert.equal(negTarget.unavailable_reason, "invalid_target_amount");
+
+      const blankCurrency = calculateGoalProgress(
+        makeGoal({ id: 3, target_amount: 1000, currency: "   " }),
+        []
+      );
+      assert.equal(blankCurrency.available, false);
+      assert.equal(blankCurrency.currency, "");
+      assert.equal(blankCurrency.unavailable_reason, "invalid_currency");
+
+      const unsupportedCurrency = calculateGoalProgress(
+        makeGoal({ id: 4, target_amount: 1000, currency: "JPY" }),
+        []
+      );
+      assert.equal(unsupportedCurrency.available, false);
+      assert.equal(unsupportedCurrency.unavailable_reason, "invalid_currency");
+    });
   });
 
   describe("withdrawal validation", () => {
@@ -259,7 +365,7 @@ describe("Stage 4 Domain — Savings Goals", () => {
       assert.equal(result.error_code, "non_positive_amount");
     });
 
-    it("rejects withdrawals on archived goals or malformed inputs", () => {
+    it("rejects withdrawals on archived goals or malformed/whitespace inputs", () => {
       const archived = validateGoalWithdrawal(50, 500, { goalStatus: "archived" });
       assert.equal(archived.valid, false);
       assert.equal(archived.error_code, "goal_archived");
@@ -267,6 +373,26 @@ describe("Stage 4 Domain — Savings Goals", () => {
       const invalidAmt = validateGoalWithdrawal("abc", 500);
       assert.equal(invalidAmt.valid, false);
       assert.equal(invalidAmt.error_code, "invalid_amount");
+
+      const emptyStringAmt = validateGoalWithdrawal("", 500);
+      assert.equal(emptyStringAmt.valid, false);
+      assert.equal(emptyStringAmt.error_code, "invalid_amount");
+
+      const whitespaceAmt = validateGoalWithdrawal("   ", 500);
+      assert.equal(whitespaceAmt.valid, false);
+      assert.equal(whitespaceAmt.error_code, "invalid_amount");
+
+      const tabNewlineAmt = validateGoalWithdrawal("\t\n ", 500);
+      assert.equal(tabNewlineAmt.valid, false);
+      assert.equal(tabNewlineAmt.error_code, "invalid_amount");
+
+      const whitespaceBalance = validateGoalWithdrawal(50, "   ");
+      assert.equal(whitespaceBalance.valid, false);
+      assert.equal(whitespaceBalance.error_code, "invalid_balance");
+
+      const stringZero = validateGoalWithdrawal("0", 500);
+      assert.equal(stringZero.valid, false);
+      assert.equal(stringZero.error_code, "non_positive_amount");
 
       const subCent = validateGoalWithdrawal(0.001, 500);
       assert.equal(subCent.valid, false);
@@ -372,6 +498,72 @@ describe("Stage 4 Domain — Savings Goals", () => {
       assert.equal(res.suggested_monthly_amount, null);
       assert.equal(res.unavailable_reason, "past_target_date");
     });
+
+    it("uses integer minor-unit ceiling rounding so estimates never under-fund or return 0", () => {
+      const thirdSplit = calculateSuggestedMonthlyContribution({
+        targetAmount: 100,
+        currentAmount: 0,
+        currency: "NGN",
+        targetDate: "2027-02-01",
+        referenceDate: "2026-11-01",
+      });
+      assert.equal(thirdSplit.available, true);
+      assert.equal(thirdSplit.remaining_months, 3);
+      assert.equal(thirdSplit.suggested_monthly_amount, 33.34);
+
+      const tinyRemaining = calculateSuggestedMonthlyContribution({
+        targetAmount: 0.4,
+        currentAmount: 0,
+        currency: "USD",
+        targetDate: "2036-11-01",
+        referenceDate: "2026-11-01",
+      });
+      assert.equal(tinyRemaining.available, true);
+      assert.equal(tinyRemaining.remaining_months, 120);
+      assert.equal(tinyRemaining.suggested_monthly_amount, 0.01);
+    });
+
+    it("rejects archived goals, invalid target_amount, blank/invalid currency, and invalid_ledger in estimates", () => {
+      const archived = calculateSuggestedMonthlyContribution({
+        targetAmount: 1000,
+        currentAmount: 100,
+        currency: "NGN",
+        targetDate: "2027-06-01",
+        referenceDate: "2026-11-01",
+        status: "archived",
+      });
+      assert.equal(archived.available, false);
+      assert.equal(archived.unavailable_reason, "goal_archived");
+
+      const invalidTarget = calculateSuggestedMonthlyContribution({
+        targetAmount: 0,
+        currentAmount: 0,
+        currency: "NGN",
+        targetDate: "2027-06-01",
+        referenceDate: "2026-11-01",
+      });
+      assert.equal(invalidTarget.available, false);
+      assert.equal(invalidTarget.unavailable_reason, "invalid_target_amount");
+
+      const invalidCurr = calculateSuggestedMonthlyContribution({
+        targetAmount: 1000,
+        currentAmount: 0,
+        currency: "  ",
+        targetDate: "2027-06-01",
+        referenceDate: "2026-11-01",
+      });
+      assert.equal(invalidCurr.available, false);
+      assert.equal(invalidCurr.currency, "");
+      assert.equal(invalidCurr.unavailable_reason, "invalid_currency");
+
+      const badLedgerRes = calculateGoalSuggestedMonthlyContribution(
+        makeGoal({ id: 1, target_amount: 1000, target_date: "2027-06-01" }),
+        [makeContribution({ id: 1, goal_id: 1, entry_type: "deposit", amount: -10 })],
+        "2026-11-01"
+      );
+      assert.equal(badLedgerRes.available, false);
+      assert.equal(badLedgerRes.unavailable_reason, "invalid_ledger");
+    });
   });
 
   describe("currency isolation & explicit FX handling", () => {
@@ -437,6 +629,49 @@ describe("Stage 4 Domain — Savings Goals", () => {
       });
       assert.equal(resolvedAggregate.conversion_unavailable, false);
       assert.equal(resolvedAggregate.total_target_converted, 210000);
+    });
+
+    it("excludes archived goals unless includeArchivedInTotals is true and rejects blank/malformed currencies", () => {
+      const goals: SavingsGoal[] = [
+        makeGoal({ id: 1, target_amount: 1000, currency: "NGN", status: "active" }),
+        makeGoal({ id: 2, target_amount: 500, currency: "NGN", status: "archived" }),
+      ];
+
+      const activeOnly = summarizeSavingsGoalsByCurrency(goals, []);
+      assert.equal(activeOnly.by_currency[0]?.total_target, 1000);
+      assert.equal(activeOnly.by_currency[0]?.archived_goal_count, 0);
+
+      const withArchived = summarizeSavingsGoalsByCurrency(goals, [], {
+        includeArchivedInTotals: true,
+      });
+      assert.equal(withArchived.by_currency[0]?.total_target, 1500);
+      assert.equal(withArchived.by_currency[0]?.archived_goal_count, 1);
+
+      const badCurrencyGoals: SavingsGoal[] = [
+        makeGoal({ id: 1, target_amount: 1000, currency: "NGN" }),
+        makeGoal({ id: 2, target_amount: 500, currency: "   " }),
+      ];
+      const badSummary = summarizeSavingsGoalsByCurrency(badCurrencyGoals, [], {
+        displayCurrency: "NGN",
+      });
+      assert.equal(badSummary.by_currency.length, 1);
+      assert.equal(badSummary.by_currency[0]?.currency, "NGN");
+      assert.equal(badSummary.conversion_unavailable, true);
+      assert.equal(badSummary.unavailable_reason, "invalid_currency");
+      assert.equal(badSummary.total_target_converted, null);
+
+      const badSingleConv = convertGoalCurrencyAmount(100, "", "NGN");
+      assert.equal(badSingleConv.available, false);
+      assert.equal(badSingleConv.unavailable_reason, "invalid_currency");
+
+      const badAmountConv = convertGoalCurrencyAmount(
+        "   " as unknown as number,
+        "USD",
+        "NGN",
+        { ratesByBase: { USD: { NGN: 1600 } } }
+      );
+      assert.equal(badAmountConv.available, false);
+      assert.equal(badAmountConv.unavailable_reason, "invalid_amount");
     });
   });
 });
@@ -531,6 +766,36 @@ describe("Stage 4 Domain — Upcoming Expenses & Recurrence", () => {
       assert.equal(res.is_overdue, false);
     });
 
+    it("7b. skipped status is accepted, takes precedence over past due date, and rejects unknown statuses", () => {
+      const skipped = calculateUpcomingExpenseDueStatus(
+        makeUpcomingExpense({
+          id: 1,
+          due_date: "2026-10-01",
+          amount: 1000,
+          status: "skipped",
+        }),
+        "2026-11-26"
+      );
+      assert.equal(skipped.available, true);
+      assert.equal(skipped.display_state, "skipped");
+      assert.equal(skipped.is_overdue, false);
+      assert.equal(skipped.is_due_today, false);
+      assert.equal(skipped.is_due_soon, false);
+
+      const invalid = calculateUpcomingExpenseDueStatus(
+        makeUpcomingExpense({
+          id: 2,
+          due_date: "2026-11-28",
+          amount: 1000,
+          status: "paused" as unknown as UpcomingExpense["status"],
+        }),
+        "2026-11-26"
+      );
+      assert.equal(invalid.available, false);
+      assert.equal(invalid.display_state, null);
+      assert.equal(invalid.unavailable_reason, "invalid_status");
+    });
+
     it("12. rejects invalid dates cleanly without throwing", () => {
       assert.equal(parseStrictCanonicalDate("2026-02-29"), null);
       assert.equal(parseStrictCanonicalDate("2026-11-26T00:00:00Z"), null);
@@ -558,11 +823,12 @@ describe("Stage 4 Domain — Upcoming Expenses & Recurrence", () => {
       makeUpcomingExpense({ id: 3, due_date: "2026-10-25", amount: 3000, status: "pending", currency: "NGN" }),
       makeUpcomingExpense({ id: 4, due_date: "2026-11-15", amount: 8000, status: "paid", currency: "NGN" }),
       makeUpcomingExpense({ id: 5, due_date: "2026-11-20", amount: 4000, status: "cancelled", currency: "NGN" }),
+      makeUpcomingExpense({ id: 8, due_date: "2026-11-22", amount: 2500, status: "skipped", currency: "NGN" }),
       makeUpcomingExpense({ id: 6, due_date: "2026-12-05", amount: 12000, status: "pending", currency: "NGN" }),
       makeUpcomingExpense({ id: 7, due_date: "2026-11-29", amount: 50, status: "pending", currency: "USD" }),
     ];
 
-    it("8 & 10. calculates current-month pending total and excludes paid/cancelled/future-month items", () => {
+    it("8 & 10. calculates current-month pending total and excludes paid/skipped/cancelled/future-month items", () => {
       const summary = calculateMonthlyCommitments(sampleExpenses, {
         monthKey: "2026-11",
         includeOverdue: false,
@@ -630,6 +896,45 @@ describe("Stage 4 Domain — Upcoming Expenses & Recurrence", () => {
       assert.equal(res.available, true);
       assert.equal(res.excluded_invalid_date_count, 1);
       assert.equal(res.totals_by_currency[0]?.total_amount, 200);
+    });
+
+    it("requires a valid canonical referenceDate whenever includeOverdue is true and ignores malformed amounts", () => {
+      const missingRef = calculateMonthlyCommitments(sampleExpenses, {
+        monthKey: "2026-11",
+        includeOverdue: true,
+      });
+      assert.equal(missingRef.available, false);
+      assert.equal(missingRef.unavailable_reason, "invalid_reference_date");
+      assert.deepEqual(missingRef.totals_by_currency, []);
+
+      const invalidRef = calculateMonthlyCommitments(sampleExpenses, {
+        monthKey: "2026-11",
+        includeOverdue: true,
+        referenceDate: "2026-02-30",
+      });
+      assert.equal(invalidRef.available, false);
+      assert.equal(invalidRef.unavailable_reason, "invalid_reference_date");
+
+      const withBadAmounts = calculateMonthlyCommitments(
+        [
+          makeUpcomingExpense({
+            id: 10,
+            due_date: "2026-11-20",
+            amount: true as unknown as number,
+          }),
+          makeUpcomingExpense({
+            id: 11,
+            due_date: "2026-11-21",
+            amount: "   " as unknown as number,
+          }),
+          makeUpcomingExpense({ id: 12, due_date: "2026-11-22", amount: -100 }),
+          makeUpcomingExpense({ id: 13, due_date: "2026-11-23", amount: 450 }),
+        ],
+        { monthKey: "2026-11" }
+      );
+      assert.equal(withBadAmounts.available, true);
+      assert.equal(withBadAmounts.totals_by_currency[0]?.total_amount, 450);
+      assert.equal(withBadAmounts.totals_by_currency[0]?.expense_count, 1);
     });
   });
 
@@ -796,5 +1101,282 @@ describe("Stage 4 Domain — Upcoming Expenses & Recurrence", () => {
       assert.equal(novDue.days_until_due, 1);
       assert.equal(novDue.display_state, "due_soon");
     });
+
+    it("rejects inactive rules cleanly in both single-step and schedule generation", () => {
+      const inactive = makeRule({
+        frequency: "monthly",
+        next_due_date: "2026-11-15",
+        is_active: false,
+      });
+      const single = calculateNextRecurrenceDate(inactive);
+      assert.equal(single.available, false);
+      assert.equal(single.unavailable_reason, "inactive_rule");
+      assert.deepEqual(generateRecurrenceSchedule(inactive, 4), []);
+    });
+
+    it("preserves null-anchor day across short months and leap years without drift or mutating rule", () => {
+      const monthlyNullAnchor = makeRule({
+        frequency: "monthly",
+        anchor_day: null,
+        next_due_date: "2025-01-31",
+      });
+      assert.deepEqual(generateRecurrenceSchedule(monthlyNullAnchor, 4), [
+        "2025-01-31",
+        "2025-02-28",
+        "2025-03-31",
+        "2025-04-30",
+      ]);
+      assert.equal(monthlyNullAnchor.anchor_day, null);
+
+      const leapMonthlyNullAnchor = makeRule({
+        frequency: "monthly",
+        anchor_day: null,
+        next_due_date: "2024-01-31",
+      });
+      assert.deepEqual(generateRecurrenceSchedule(leapMonthlyNullAnchor, 3), [
+        "2024-01-31",
+        "2024-02-29",
+        "2024-03-31",
+      ]);
+
+      const quarterlyNullAnchor = makeRule({
+        frequency: "quarterly",
+        anchor_day: null,
+        next_due_date: "2026-01-31",
+      });
+      assert.deepEqual(generateRecurrenceSchedule(quarterlyNullAnchor, 4), [
+        "2026-01-31",
+        "2026-04-30",
+        "2026-07-31",
+        "2026-10-31",
+      ]);
+
+      const yearlyNullAnchor = makeRule({
+        frequency: "yearly",
+        anchor_day: null,
+        next_due_date: "2024-02-29",
+      });
+      assert.deepEqual(generateRecurrenceSchedule(yearlyNullAnchor, 5), [
+        "2024-02-29",
+        "2025-02-28",
+        "2026-02-28",
+        "2027-02-28",
+        "2028-02-29",
+      ]);
+
+      const explicitAnchorTakesPrecedence = makeRule({
+        frequency: "monthly",
+        anchor_day: 31,
+        next_due_date: "2025-02-28",
+      });
+      assert.deepEqual(
+        generateRecurrenceSchedule(explicitAnchorTakesPrecedence, 3),
+        ["2025-02-28", "2025-03-31", "2025-04-30"]
+      );
+    });
+  });
+
+  describe("recurrence settlement & end_date lifecycle", () => {
+    it("skipping settles occurrence and advances schedule without creating a transaction or altering Safe-to-Spend", () => {
+      const rule = makeRule({
+        id: 11,
+        frequency: "monthly",
+        anchor_day: 31,
+        next_due_date: "2026-01-31",
+        end_date: "2026-04-30",
+      });
+      const occurrence = makeUpcomingExpense({
+        id: 101,
+        recurrence_rule_id: 11,
+        due_date: "2026-01-31",
+        amount: 25000,
+        status: "pending",
+      });
+
+      const res = settleRecurringExpenseOccurrence(rule, occurrence, {
+        action: "skipped",
+      });
+      assert.equal(res.available, true);
+      assert.equal(res.action, "skipped");
+      assert.equal(res.settled_occurrence?.status, "skipped");
+      assert.equal(res.settled_occurrence?.linked_transaction_id, null);
+      assert.equal(res.settled_occurrence?.paid_at, null);
+      assert.equal(res.creates_financial_transaction, false);
+      assert.equal(res.affects_safe_to_spend, false);
+      assert.equal(res.reached_end_date, false);
+      assert.equal(res.should_generate_next_occurrence, true);
+      assert.equal(res.next_occurrence_due_date, "2026-02-28");
+      assert.equal(res.updated_rule?.is_active, true);
+      assert.equal(res.updated_rule?.next_due_date, "2026-02-28");
+      // Originals must remain unmutated
+      assert.equal(occurrence.status, "pending");
+      assert.equal(rule.next_due_date, "2026-01-31");
+    });
+
+    it("rejects invalid skip/pay transition payloads and already-settled occurrences", () => {
+      const rule = makeRule({ id: 12, frequency: "monthly", next_due_date: "2026-11-15" });
+      const pending = makeUpcomingExpense({
+        id: 102,
+        recurrence_rule_id: 12,
+        due_date: "2026-11-15",
+        amount: 5000,
+        status: "pending",
+      });
+
+      const skipWithTx = settleRecurringExpenseOccurrence(rule, pending, {
+        action: "skipped",
+        linked_transaction_id: 99,
+      });
+      assert.equal(skipWithTx.available, false);
+      assert.equal(skipWithTx.unavailable_reason, "unexpected_linked_transaction");
+
+      const payWithoutTx = settleRecurringExpenseOccurrence(rule, pending, {
+        action: "paid",
+      });
+      assert.equal(payWithoutTx.available, false);
+      assert.equal(payWithoutTx.unavailable_reason, "missing_linked_transaction");
+
+      const alreadySkipped = makeUpcomingExpense({
+        id: 103,
+        recurrence_rule_id: 12,
+        due_date: "2026-11-15",
+        amount: 5000,
+        status: "skipped",
+      });
+      const resettled = settleRecurringExpenseOccurrence(rule, alreadySkipped, {
+        action: "paid",
+        linked_transaction_id: 50,
+        paid_at: "2026-11-15T12:00:00.000Z",
+      });
+      assert.equal(resettled.available, false);
+      assert.equal(resettled.unavailable_reason, "occurrence_already_settled");
+    });
+
+    it("monthly rule reaching end_date deactivates rule, preserves settled occurrence, caps next_due_date <= end_date, and generates no next occurrence", () => {
+      const rule = makeRule({
+        id: 21,
+        frequency: "monthly",
+        anchor_day: 31,
+        next_due_date: "2026-02-28",
+        end_date: "2026-03-15",
+      });
+      const finalOccurrence = makeUpcomingExpense({
+        id: 201,
+        recurrence_rule_id: 21,
+        due_date: "2026-02-28",
+        amount: 40000,
+        status: "pending",
+      });
+
+      const paidFinal = settleRecurringExpenseOccurrence(rule, finalOccurrence, {
+        action: "paid",
+        linked_transaction_id: 777,
+        paid_at: "2026-02-28T09:00:00.000Z",
+      });
+      assert.equal(paidFinal.available, true);
+      assert.equal(paidFinal.settled_occurrence?.status, "paid");
+      assert.equal(paidFinal.settled_occurrence?.linked_transaction_id, 777);
+      assert.equal(paidFinal.reached_end_date, true);
+      assert.equal(paidFinal.should_generate_next_occurrence, false);
+      assert.equal(paidFinal.next_occurrence_due_date, null);
+      assert.equal(paidFinal.updated_rule?.is_active, false);
+      assert.equal(paidFinal.updated_rule?.next_due_date, "2026-02-28");
+      assert.ok(paidFinal.updated_rule!.next_due_date <= rule.end_date!);
+
+      const skippedFinal = settleRecurringExpenseOccurrence(rule, finalOccurrence, {
+        action: "skipped",
+      });
+      assert.equal(skippedFinal.available, true);
+      assert.equal(skippedFinal.settled_occurrence?.status, "skipped");
+      assert.equal(skippedFinal.creates_financial_transaction, false);
+      assert.equal(skippedFinal.affects_safe_to_spend, false);
+      assert.equal(skippedFinal.reached_end_date, true);
+      assert.equal(skippedFinal.should_generate_next_occurrence, false);
+      assert.equal(skippedFinal.next_occurrence_due_date, null);
+      assert.equal(skippedFinal.updated_rule?.is_active, false);
+      assert.equal(skippedFinal.updated_rule?.next_due_date, "2026-02-28");
+    });
+
+    it("quarterly rule reaching end_date deactivates rule without advancing past end_date", () => {
+      const rule = makeRule({
+        id: 22,
+        frequency: "quarterly",
+        anchor_day: 31,
+        next_due_date: "2026-09-30",
+        end_date: "2026-09-30",
+      });
+      const finalOccurrence = makeUpcomingExpense({
+        id: 202,
+        recurrence_rule_id: 22,
+        due_date: "2026-09-30",
+        amount: 90000,
+        status: "pending",
+      });
+
+      const paidFinal = settleRecurringExpenseOccurrence(rule, finalOccurrence, {
+        action: "paid",
+        linked_transaction_id: 888,
+        paid_at: "2026-09-30T14:00:00.000Z",
+      });
+      assert.equal(paidFinal.available, true);
+      assert.equal(paidFinal.settled_occurrence?.status, "paid");
+      assert.equal(paidFinal.reached_end_date, true);
+      assert.equal(paidFinal.should_generate_next_occurrence, false);
+      assert.equal(paidFinal.next_occurrence_due_date, null);
+      assert.equal(paidFinal.updated_rule?.is_active, false);
+      assert.equal(paidFinal.updated_rule?.next_due_date, "2026-09-30");
+
+      const skippedFinal = settleRecurringExpenseOccurrence(rule, finalOccurrence, {
+        action: "skipped",
+      });
+      assert.equal(skippedFinal.available, true);
+      assert.equal(skippedFinal.settled_occurrence?.status, "skipped");
+      assert.equal(skippedFinal.updated_rule?.is_active, false);
+      assert.equal(skippedFinal.updated_rule?.next_due_date, "2026-09-30");
+      assert.equal(skippedFinal.should_generate_next_occurrence, false);
+      assert.equal(skippedFinal.creates_financial_transaction, false);
+    });
+
+    it("yearly rule reaching end_date deactivates rule without advancing past end_date", () => {
+      const rule = makeRule({
+        id: 23,
+        frequency: "yearly",
+        anchor_day: 29,
+        next_due_date: "2026-02-28",
+        end_date: "2026-03-01",
+      });
+      const finalOccurrence = makeUpcomingExpense({
+        id: 203,
+        recurrence_rule_id: 23,
+        due_date: "2026-02-28",
+        amount: 250000,
+        status: "pending",
+      });
+
+      const paidFinal = settleRecurringExpenseOccurrence(rule, finalOccurrence, {
+        action: "paid",
+        linked_transaction_id: 999,
+        paid_at: "2026-02-28T10:30:00.000Z",
+      });
+      assert.equal(paidFinal.available, true);
+      assert.equal(paidFinal.settled_occurrence?.status, "paid");
+      assert.equal(paidFinal.reached_end_date, true);
+      assert.equal(paidFinal.should_generate_next_occurrence, false);
+      assert.equal(paidFinal.next_occurrence_due_date, null);
+      assert.equal(paidFinal.updated_rule?.is_active, false);
+      assert.equal(paidFinal.updated_rule?.next_due_date, "2026-02-28");
+      assert.ok(paidFinal.updated_rule!.next_due_date <= rule.end_date!);
+
+      const skippedFinal = settleRecurringExpenseOccurrence(rule, finalOccurrence, {
+        action: "skipped",
+      });
+      assert.equal(skippedFinal.available, true);
+      assert.equal(skippedFinal.settled_occurrence?.status, "skipped");
+      assert.equal(skippedFinal.updated_rule?.is_active, false);
+      assert.equal(skippedFinal.updated_rule?.next_due_date, "2026-02-28");
+      assert.equal(skippedFinal.should_generate_next_occurrence, false);
+      assert.equal(skippedFinal.affects_safe_to_spend, false);
+    });
   });
 });
+

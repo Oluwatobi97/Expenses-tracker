@@ -3,13 +3,21 @@ import cors from "cors";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import dotenv from "dotenv";
-import pool from "./config/db.config.js";
+import pool, {
+  isMockDatabasePool,
+  isTransientConnectionError,
+} from "./config/db.config.js";
 import { PoolClient } from "pg";
 import { SERVER_CONFIG } from "./config/server.config.js";
 import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
-import { runMigrations, verifyDatabaseSchema } from "./db/migrate.js";
+import {
+  SchemaVerificationResult,
+  runMigrations,
+  verifyDatabaseSchema,
+} from "./db/migrate.js";
+import { DbQueryClient, withDatabaseTransaction } from "./utils/dbTransaction.js";
 import {
   createNotification,
   getAllNotifications,
@@ -31,12 +39,14 @@ import {
 } from "./models/monthlyBudget.js";
 import { checkLimits } from "./services/limitAlerts.js";
 import {
+  parsePositivePgInt4,
   validateCreateBudgetPayload,
   validateRegisterPayload,
   validateTransactionPayload,
   validateUpdateBudgetPayload,
   validateUserLimitPayload,
 } from "./utils/validation.js";
+import { createStage4Router } from "./routes/stage4Routes.js";
 
 const ADMIN_EMAIL = "victortobi2000@gmail.com";
 
@@ -106,6 +116,104 @@ function isOwnerOrAdmin(
   );
 }
 
+class TransactionRouteError extends Error {
+  readonly statusCode: number;
+  constructor(statusCode: number, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+async function findStage4TransactionReference(
+  client: DbQueryClient,
+  transactionIds: number[]
+): Promise<"savings_goal_contributions" | "upcoming_expenses" | null> {
+  if (transactionIds.length === 0) {
+    return null;
+  }
+
+  const regRes = await client.query(
+    `SELECT
+       to_regclass('public.savings_goal_contributions') AS sgc_tbl,
+       to_regclass('public.upcoming_expenses') AS ue_tbl`
+  );
+  const regRow = regRes.rows[0] ?? {};
+
+  if (regRow.sgc_tbl) {
+    const sgcRes = await client.query(
+      `SELECT id
+       FROM savings_goal_contributions
+       WHERE linked_transaction_id = ANY($1::int[])
+          OR reversal_transaction_id = ANY($1::int[])
+       LIMIT 1`,
+      [transactionIds]
+    );
+    if (sgcRes.rows.length > 0) {
+      return "savings_goal_contributions";
+    }
+  }
+
+  if (regRow.ue_tbl) {
+    const ueRes = await client.query(
+      `SELECT id
+       FROM upcoming_expenses
+       WHERE linked_transaction_id = ANY($1::int[])
+       LIMIT 1`,
+      [transactionIds]
+    );
+    if (ueRes.rows.length > 0) {
+      return "upcoming_expenses";
+    }
+  }
+
+  return null;
+}
+
+export async function verifyProductionSchemaReadiness(
+  options: {
+    verifySchema?: () => Promise<SchemaVerificationResult>;
+    nodeEnv?: string;
+    databaseUrl?: string;
+    enableStage4Routes?: string;
+  } = {}
+): Promise<void> {
+  const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV;
+  const databaseUrl = options.databaseUrl ?? process.env.DATABASE_URL;
+  const enableStage4Routes =
+    options.enableStage4Routes ?? process.env.ENABLE_STAGE4_ROUTES;
+
+  // Preserve mock/test environments when DATABASE_URL is unset
+  if (!databaseUrl) {
+    return;
+  }
+
+  const shouldCheckStage3B = nodeEnv === "production";
+  const shouldCheckStage4 = enableStage4Routes !== "false";
+
+  if (!shouldCheckStage3B && !shouldCheckStage4) {
+    return;
+  }
+
+  // If using an explicit custom verifier (tests) or a real PG pool, verify schema readiness
+  if (!options.verifySchema && isMockDatabasePool(pool)) {
+    return;
+  }
+
+  const verifyFn =
+    options.verifySchema ?? (() => verifyDatabaseSchema(pool));
+  const schemaStatus = await verifyFn();
+  if (shouldCheckStage3B && !schemaStatus.readyForStage3B) {
+    throw new Error(
+      "Database schema is not ready for Stage 3B. Run migrations before starting production server."
+    );
+  }
+  if (shouldCheckStage4 && !schemaStatus.readyForStage4) {
+    throw new Error(
+      "Database schema is not ready for Stage 4 (migrations 008-010 required). Run migrations before starting the server, or set ENABLE_STAGE4_ROUTES=false for Stage 3B only."
+    );
+  }
+}
+
 // Load environment variables from the root directory
 dotenv.config({ path: path.resolve(process.cwd(), ".env") });
 
@@ -155,7 +263,7 @@ export const app = express();
 app.use(
   cors({
     origin: true,
-    methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
     credentials: true,
   })
@@ -268,6 +376,11 @@ app.post("/api/auth/login", async (req: Request, res: Response) => {
     });
   } catch (error: any) {
     console.error("Login error details:", error);
+    if (isTransientConnectionError(error)) {
+      return res.status(503).json({
+        message: "Database temporarily unavailable. Please try again in a moment.",
+      });
+    }
     res.status(500).json({
       message: "Login failed",
       error: error?.message || "Unknown error",
@@ -331,6 +444,11 @@ app.post("/api/auth/register", async (req: Request, res: Response) => {
       code: error.code,
       detail: error.detail,
     });
+    if (isTransientConnectionError(error)) {
+      return res.status(503).json({
+        message: "Database temporarily unavailable. Please try again in a moment.",
+      });
+    }
     res.status(500).json({
       message: "Registration failed",
       error: error.message || "Unknown error",
@@ -345,20 +463,75 @@ app.get(
   async (req: AuthenticatedRequest, res: Response) => {
     let client: PoolClient | null = null;
     try {
-      const targetUserId = Number(req.params.userId);
+      const targetUserId = parsePositivePgInt4(req.params.userId);
+      if (!targetUserId) {
+        return res.status(400).json({ message: "Invalid user ID" });
+      }
       if (!isOwnerOrAdmin(req.authUser, targetUserId)) {
         return res.status(403).json({ message: "Access denied" });
       }
 
       client = await pool.connect();
-      const result = await client.query(
-        "SELECT * FROM transactions WHERE user_id = $1 ORDER BY date DESC",
-        [targetUserId]
+      const probeRes = await client.query(
+        `SELECT
+           to_regclass('public.savings_goal_contributions') AS sgc_tbl,
+           EXISTS (
+             SELECT 1
+             FROM information_schema.columns
+             WHERE table_schema = 'public'
+               AND table_name = 'savings_goal_contributions'
+               AND column_name = 'reversal_transaction_id'
+           ) AS has_reversal_tx_col`
       );
-      const rows = result.rows.map((row) => ({
-        ...row,
-        category: row.category || "Uncategorized",
-      }));
+      const probeRow = probeRes.rows[0] ?? {};
+      const canJoinReversals =
+        Boolean(probeRow.sgc_tbl) && Boolean(probeRow.has_reversal_tx_col);
+
+      const result = canJoinReversals
+        ? await client.query(
+            `SELECT t.*,
+                    sgc.id AS reversal_contribution_id,
+                    sgc.goal_id AS reversed_goal_id,
+                    (sgc.id IS NOT NULL) AS is_reversal_compensation
+             FROM transactions t
+             LEFT JOIN savings_goal_contributions sgc
+               ON sgc.reversal_transaction_id = t.id
+              AND sgc.user_id = t.user_id
+              AND sgc.entry_type = 'reversal'
+             WHERE t.user_id = $1
+             ORDER BY t.date DESC`,
+            [targetUserId]
+          )
+        : await client.query(
+            "SELECT * FROM transactions WHERE user_id = $1 ORDER BY date DESC",
+            [targetUserId]
+          );
+
+      const rows = result.rows.map((row) => {
+        const isReversalComp = Boolean(row.is_reversal_compensation);
+        const rowType = String(row.type);
+        return {
+          ...row,
+          category: row.category || "Uncategorized",
+          is_reversal_compensation: isReversalComp,
+          reversal_contribution_id:
+            row.reversal_contribution_id !== null &&
+            row.reversal_contribution_id !== undefined
+              ? Number(row.reversal_contribution_id)
+              : null,
+          reversed_goal_id:
+            row.reversed_goal_id !== null &&
+            row.reversed_goal_id !== undefined
+              ? Number(row.reversed_goal_id)
+              : null,
+          income_classification:
+            rowType === "income"
+              ? isReversalComp
+                ? "reversal_compensation"
+                : "earned_income"
+              : null,
+        };
+      });
       res.json(rows);
     } catch (error) {
       console.error("Get transactions error:", error);
@@ -378,11 +551,17 @@ app.post(
   async (req: AuthenticatedRequest, res: Response) => {
     let client: PoolClient | null = null;
     try {
-      const authenticatedUserId = Number(req.authUser?.userId);
+      const authenticatedUserId = parsePositivePgInt4(req.authUser?.userId);
+      if (!authenticatedUserId) {
+        return res.status(401).json({ message: "Invalid authentication token payload" });
+      }
       const requestedUserId =
         req.body?.user_id !== undefined
-          ? Number(req.body.user_id)
+          ? parsePositivePgInt4(req.body.user_id)
           : authenticatedUserId;
+      if (!requestedUserId) {
+        return res.status(400).json({ message: "Invalid user ID" });
+      }
       if (!isOwnerOrAdmin(req.authUser, requestedUserId)) {
         return res.status(403).json({ message: "Access denied" });
       }
@@ -434,15 +613,14 @@ app.post(
   }
 );
 
-// Update transaction endpoint (edit only within 3 hours)
+// Update transaction endpoint (edit only within 3 hours; blocked if linked to Stage 4)
 app.put(
   "/api/transactions/:id",
   authenticateToken,
   async (req: AuthenticatedRequest, res: Response) => {
-    let client: PoolClient | null = null;
     try {
-      const transactionId = Number(req.params.id);
-      if (!Number.isInteger(transactionId) || transactionId <= 0) {
+      const transactionId = parsePositivePgInt4(req.params.id);
+      if (!transactionId) {
         return res.status(400).json({ message: "Invalid transaction ID" });
       }
 
@@ -453,87 +631,124 @@ app.put(
         });
       }
 
-      client = await pool.connect();
-      const txResult = await client.query(
-        "SELECT * FROM transactions WHERE id = $1",
-        [transactionId]
-      );
-      if (txResult.rows.length === 0) {
-        return res.status(404).json({ message: "Transaction not found" });
-      }
-      const transaction = txResult.rows[0];
-      if (!isOwnerOrAdmin(req.authUser, Number(transaction.user_id))) {
-        return res.status(403).json({ message: "Access denied" });
-      }
+      const updated = await withDatabaseTransaction(pool, async (client) => {
+        const txResult = await client.query(
+          "SELECT * FROM transactions WHERE id = $1 FOR UPDATE",
+          [transactionId]
+        );
+        if (txResult.rows.length === 0) {
+          throw new TransactionRouteError(404, "Transaction not found");
+        }
+        const transaction = txResult.rows[0];
+        if (!isOwnerOrAdmin(req.authUser, Number(transaction.user_id))) {
+          throw new TransactionRouteError(403, "Access denied");
+        }
 
-      const createdAt = new Date(transaction.created_at);
-      const now = new Date();
-      const diffMs = now.getTime() - createdAt.getTime();
-      const diffHours = diffMs / (1000 * 60 * 60);
-      if (diffHours > 3) {
-        return res.status(403).json({
-          message: "You can only edit a transaction within 3 hours of creation.",
+        const stage4Ref = await findStage4TransactionReference(client, [
+          transactionId,
+        ]);
+        if (stage4Ref) {
+          throw new TransactionRouteError(
+            409,
+            "This transaction is linked to a savings goal or upcoming expense record and cannot be modified directly."
+          );
+        }
+
+        const createdAt = new Date(transaction.created_at);
+        const now = new Date();
+        const diffMs = now.getTime() - createdAt.getTime();
+        const diffHours = diffMs / (1000 * 60 * 60);
+        if (diffHours > 3) {
+          throw new TransactionRouteError(
+            403,
+            "You can only edit a transaction within 3 hours of creation."
+          );
+        }
+
+        const { type, amount, date, description } = validation.data!;
+        const nextCategory =
+          validation.data!.category !== undefined
+            ? validation.data!.category
+            : transaction.category || "Uncategorized";
+        const updateResult = await client.query(
+          "UPDATE transactions SET type = $1, amount = $2, date = $3, description = $4, category = $5, updated_at = CURRENT_TIMESTAMP WHERE id = $6 RETURNING *",
+          [type, amount, date, description, nextCategory, transactionId]
+        );
+        const row = updateResult.rows[0];
+        return {
+          ...row,
+          category: row.category || nextCategory,
+        };
+      });
+
+      return res.json(updated);
+    } catch (error: any) {
+      if (error instanceof TransactionRouteError) {
+        return res.status(error.statusCode).json({ message: error.message });
+      }
+      if (error?.code === "23503") {
+        return res.status(409).json({
+          message:
+            "This transaction is linked to a savings goal or upcoming expense record and cannot be modified directly.",
         });
       }
-
-      const { type, amount, date, description } = validation.data;
-      const nextCategory =
-        validation.data.category !== undefined
-          ? validation.data.category
-          : transaction.category || "Uncategorized";
-      const updateResult = await client.query(
-        "UPDATE transactions SET type = $1, amount = $2, date = $3, description = $4, category = $5, updated_at = CURRENT_TIMESTAMP WHERE id = $6 RETURNING *",
-        [type, amount, date, description, nextCategory, transactionId]
-      );
-      const updated = updateResult.rows[0];
-      res.json({
-        ...updated,
-        category: updated.category || nextCategory,
-      });
-    } catch (error) {
       console.error("Update transaction error:", error);
-      res.status(500).json({ message: "Internal server error" });
-    } finally {
-      if (client) {
-        client.release();
-      }
+      return res.status(500).json({ message: "Internal server error" });
     }
   }
 );
 
-// Delete a single transaction by ID
+// Delete a single transaction by ID (blocked if linked to Stage 4)
 app.delete(
   "/api/transactions/:id",
   authenticateToken,
   async (req: AuthenticatedRequest, res: Response) => {
-    let client: PoolClient | null = null;
     try {
-      const transactionId = Number(req.params.id);
-      if (!Number.isFinite(transactionId)) {
+      const transactionId = parsePositivePgInt4(req.params.id);
+      if (!transactionId) {
         return res.status(400).json({ message: "Invalid transaction ID" });
       }
 
-      client = await pool.connect();
-      const txResult = await client.query(
-        "SELECT * FROM transactions WHERE id = $1",
-        [transactionId]
-      );
-      if (txResult.rows.length === 0) {
-        return res.status(404).json({ message: "Transaction not found" });
-      }
-      if (!isOwnerOrAdmin(req.authUser, Number(txResult.rows[0].user_id))) {
-        return res.status(403).json({ message: "Access denied" });
-      }
+      await withDatabaseTransaction(pool, async (client) => {
+        const txResult = await client.query(
+          "SELECT * FROM transactions WHERE id = $1 FOR UPDATE",
+          [transactionId]
+        );
+        if (txResult.rows.length === 0) {
+          throw new TransactionRouteError(404, "Transaction not found");
+        }
+        if (!isOwnerOrAdmin(req.authUser, Number(txResult.rows[0].user_id))) {
+          throw new TransactionRouteError(403, "Access denied");
+        }
 
-      await client.query("DELETE FROM transactions WHERE id = $1 RETURNING *", [
-        transactionId,
-      ]);
-      res.json({ message: "Transaction deleted successfully" });
-    } catch (error) {
+        const stage4Ref = await findStage4TransactionReference(client, [
+          transactionId,
+        ]);
+        if (stage4Ref) {
+          throw new TransactionRouteError(
+            409,
+            "Cannot delete this transaction because it is linked to a savings goal or upcoming expense record."
+          );
+        }
+
+        await client.query("DELETE FROM transactions WHERE id = $1 RETURNING *", [
+          transactionId,
+        ]);
+      });
+
+      return res.json({ message: "Transaction deleted successfully" });
+    } catch (error: any) {
+      if (error instanceof TransactionRouteError) {
+        return res.status(error.statusCode).json({ message: error.message });
+      }
+      if (error?.code === "23503") {
+        return res.status(409).json({
+          message:
+            "Cannot delete this transaction because it is linked to a savings goal or upcoming expense record.",
+        });
+      }
       console.error("Delete transaction error:", error);
-      res.status(500).json({ message: "Internal server error" });
-    } finally {
-      if (client) client.release();
+      return res.status(500).json({ message: "Internal server error" });
     }
   }
 );
@@ -596,7 +811,10 @@ app.put(
   async (req: AuthenticatedRequest, res: Response) => {
     let client: PoolClient | null = null;
     try {
-      const { userId } = req.params;
+      const targetUserId = parsePositivePgInt4(req.params.userId);
+      if (!targetUserId) {
+        return res.status(400).json({ message: "Invalid user ID" });
+      }
       const { active } = req.body;
       if (typeof active !== "boolean") {
         return res
@@ -607,12 +825,16 @@ app.put(
       client = await pool.connect();
       const result = await client.query(
         "UPDATE users SET active = $1 WHERE id = $2 RETURNING *",
-        [active, userId]
+        [active, targetUserId]
       );
       if (result.rowCount === 0) {
         return res.status(404).json({ message: "User not found" });
       }
-      res.json({ message: "User status updated successfully", userId, active });
+      res.json({
+        message: "User status updated successfully",
+        userId: String(targetUserId),
+        active,
+      });
     } catch (error) {
       console.error("Admin update user status error:", error);
       res.status(500).json({ message: "Internal server error" });
@@ -629,7 +851,10 @@ app.get(
   async (req: AuthenticatedRequest, res: Response) => {
     let client: PoolClient | null = null;
     try {
-      const targetUserId = Number(req.params.userId);
+      const targetUserId = parsePositivePgInt4(req.params.userId);
+      if (!targetUserId) {
+        return res.status(400).json({ message: "Invalid user ID" });
+      }
       if (!isOwnerOrAdmin(req.authUser, targetUserId)) {
         return res.status(403).json({ message: "Access denied" });
       }
@@ -692,13 +917,15 @@ app.post(
   "/api/notifications",
   authenticateToken,
   async (req: AuthenticatedRequest, res: Response) => {
-    const requestedUserId = Number(req.body?.user_id || req.authUser?.userId);
+    const rawUserId =
+      req.body?.user_id !== undefined ? req.body.user_id : req.authUser?.userId;
+    const requestedUserId = parsePositivePgInt4(rawUserId);
     const message =
       typeof req.body?.message === "string" ? req.body.message.trim() : "";
     if (!requestedUserId || !message) {
       return res
         .status(400)
-        .json({ message: "user_id and message are required" });
+        .json({ message: "Valid user_id and message are required" });
     }
     if (!isOwnerOrAdmin(req.authUser, requestedUserId)) {
       return res.status(403).json({ message: "Access denied" });
@@ -738,14 +965,17 @@ app.post(
   authenticateToken,
   requireAdmin,
   async (req: AuthenticatedRequest, res: Response) => {
-    const { id } = req.params;
+    const notifId = parsePositivePgInt4(req.params.id);
+    if (!notifId) {
+      return res.status(400).json({ message: "Invalid notification ID" });
+    }
     const reply =
       typeof req.body?.reply === "string" ? req.body.reply.trim() : "";
     if (!reply) {
       return res.status(400).json({ message: "Reply is required" });
     }
     try {
-      const notification = await replyToNotification(Number(id), reply);
+      const notification = await replyToNotification(notifId, reply);
       if (!notification) {
         return res.status(404).json({ message: "Notification not found" });
       }
@@ -764,7 +994,10 @@ app.get(
   "/api/notifications/user/:user_id",
   authenticateToken,
   async (req: AuthenticatedRequest, res: Response) => {
-    const targetUserId = Number(req.params.user_id);
+    const targetUserId = parsePositivePgInt4(req.params.user_id);
+    if (!targetUserId) {
+      return res.status(400).json({ message: "Invalid user ID" });
+    }
     if (!isOwnerOrAdmin(req.authUser, targetUserId)) {
       return res.status(403).json({ message: "Access denied" });
     }
@@ -785,8 +1018,8 @@ app.put(
   "/api/notifications/:id/read",
   authenticateToken,
   async (req: AuthenticatedRequest, res: Response) => {
-    const notifId = Number(req.params.id);
-    if (!Number.isFinite(notifId)) {
+    const notifId = parsePositivePgInt4(req.params.id);
+    if (!notifId) {
       return res.status(400).json({ message: "Invalid notification ID" });
     }
     try {
@@ -824,7 +1057,10 @@ app.get(
   authenticateToken,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const targetUserId = Number(req.params.user_id);
+      const targetUserId = parsePositivePgInt4(req.params.user_id);
+      if (!targetUserId) {
+        return res.status(400).json({ message: "Invalid user ID" });
+      }
       if (!isOwnerOrAdmin(req.authUser, targetUserId)) {
         return res.status(403).json({ message: "Access denied" });
       }
@@ -845,7 +1081,10 @@ app.post(
   authenticateToken,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const targetUserId = Number(req.params.user_id);
+      const targetUserId = parsePositivePgInt4(req.params.user_id);
+      if (!targetUserId) {
+        return res.status(400).json({ message: "Invalid user ID" });
+      }
       if (!isOwnerOrAdmin(req.authUser, targetUserId)) {
         return res.status(403).json({ message: "Access denied" });
       }
@@ -877,7 +1116,10 @@ app.delete(
   authenticateToken,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const targetUserId = Number(req.params.user_id);
+      const targetUserId = parsePositivePgInt4(req.params.user_id);
+      if (!targetUserId) {
+        return res.status(400).json({ message: "Invalid user ID" });
+      }
       if (!isOwnerOrAdmin(req.authUser, targetUserId)) {
         return res.status(403).json({ message: "Access denied" });
       }
@@ -892,24 +1134,54 @@ app.delete(
   }
 );
 
-// Delete all transactions for a user
+// Delete all transactions for a user (atomic; blocked with zero partial deletes if any tx is linked to Stage 4)
 app.delete(
   "/api/transactions/user/:userId",
   authenticateToken,
   async (req: AuthenticatedRequest, res: Response) => {
-    const targetUserId = Number(req.params.userId);
+    const targetUserId = parsePositivePgInt4(req.params.userId);
+    if (!targetUserId) {
+      return res.status(400).json({ message: "Invalid user ID" });
+    }
     if (!isOwnerOrAdmin(req.authUser, targetUserId)) {
       return res.status(403).json({ message: "Access denied" });
     }
     try {
-      await pool.query("DELETE FROM transactions WHERE user_id = $1", [
-        targetUserId,
-      ]);
-      res.json({ message: "All transactions deleted successfully" });
+      await withDatabaseTransaction(pool, async (client) => {
+        const txRows = await client.query(
+          "SELECT id FROM transactions WHERE user_id = $1 FOR UPDATE",
+          [targetUserId]
+        );
+        const txIds = txRows.rows
+          .map((row) => Number(row.id))
+          .filter((id) => Number.isInteger(id) && id > 0);
+
+        const stage4Ref = await findStage4TransactionReference(client, txIds);
+        if (stage4Ref) {
+          throw new TransactionRouteError(
+            409,
+            "Cannot delete all transactions because one or more transactions are linked to savings goal or upcoming expense records."
+          );
+        }
+
+        await client.query("DELETE FROM transactions WHERE user_id = $1", [
+          targetUserId,
+        ]);
+      });
+
+      return res.json({ message: "All transactions deleted successfully" });
     } catch (error: any) {
-      res.status(500).json({
+      if (error instanceof TransactionRouteError) {
+        return res.status(error.statusCode).json({ message: error.message });
+      }
+      if (error?.code === "23503") {
+        return res.status(409).json({
+          message:
+            "Cannot delete all transactions because one or more transactions are linked to savings goal or upcoming expense records.",
+        });
+      }
+      return res.status(500).json({
         message: "Failed to delete transactions",
-        error: error.message,
       });
     }
   }
@@ -921,13 +1193,16 @@ app.get(
   authenticateToken,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
+      const userId = parsePositivePgInt4(req.authUser?.userId);
+      if (!userId) {
+        return res.status(401).json({ message: "Invalid authentication token payload" });
+      }
       const rawMonth = req.query.month;
       if (typeof rawMonth !== "string" || !validateMonthKey(rawMonth)) {
         return res.status(400).json({
           message: "Valid month query parameter (YYYY-MM) is required",
         });
       }
-      const userId = Number(req.authUser?.userId);
       const budgets = await getMonthlyBudgets(userId, rawMonth.trim());
       return res.status(200).json({ budgets });
     } catch (error: any) {
@@ -942,6 +1217,10 @@ app.post(
   authenticateToken,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
+      const userId = parsePositivePgInt4(req.authUser?.userId);
+      if (!userId) {
+        return res.status(401).json({ message: "Invalid authentication token payload" });
+      }
       const validation = validateCreateBudgetPayload(req.body);
       if (!validation.valid || !validation.data) {
         return res.status(400).json({
@@ -949,7 +1228,6 @@ app.post(
         });
       }
 
-      const userId = Number(req.authUser?.userId);
       const budget = await createMonthlyBudget(userId, validation.data);
       return res.status(201).json({ budget });
     } catch (error: any) {
@@ -971,8 +1249,12 @@ app.put(
   authenticateToken,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const budgetId = Number(req.params.id);
-      if (!Number.isInteger(budgetId) || budgetId <= 0) {
+      const userId = parsePositivePgInt4(req.authUser?.userId);
+      if (!userId) {
+        return res.status(401).json({ message: "Invalid authentication token payload" });
+      }
+      const budgetId = parsePositivePgInt4(req.params.id);
+      if (!budgetId) {
         return res.status(400).json({ message: "Invalid budget ID" });
       }
 
@@ -983,7 +1265,6 @@ app.put(
         });
       }
 
-      const userId = Number(req.authUser?.userId);
       const budget = await updateMonthlyBudget(userId, budgetId, validation.data);
       if (!budget) {
         return res.status(404).json({ message: "Monthly budget not found" });
@@ -1001,12 +1282,15 @@ app.delete(
   authenticateToken,
   async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const budgetId = Number(req.params.id);
-      if (!Number.isInteger(budgetId) || budgetId <= 0) {
+      const userId = parsePositivePgInt4(req.authUser?.userId);
+      if (!userId) {
+        return res.status(401).json({ message: "Invalid authentication token payload" });
+      }
+      const budgetId = parsePositivePgInt4(req.params.id);
+      if (!budgetId) {
         return res.status(400).json({ message: "Invalid budget ID" });
       }
 
-      const userId = Number(req.authUser?.userId);
       const deleted = await deleteMonthlyBudget(userId, budgetId);
       if (!deleted) {
         return res.status(404).json({ message: "Monthly budget not found" });
@@ -1018,6 +1302,16 @@ app.delete(
     }
   }
 );
+
+// Stage 4 endpoints: Savings Goals, Upcoming Expenses, and Recurring Rules
+if (process.env.ENABLE_STAGE4_ROUTES !== "false") {
+  app.use(
+    "/api",
+    createStage4Router(pool, authenticateToken, {
+      verifySchema: () => verifyDatabaseSchema(pool),
+    })
+  );
+}
 
 // Admin endpoint to inspect schema & migration status (metadata only, no secrets)
 app.get(
@@ -1055,11 +1349,15 @@ async function startServer() {
 
     await testDbConnection();
 
-    if (process.env.NODE_ENV === "production" && process.env.DATABASE_URL) {
-      const schemaStatus = await verifyDatabaseSchema(pool);
-      if (!schemaStatus.readyForStage3B) {
-        throw new Error(
-          "Database schema is not ready for Stage 3B. Run migrations before starting production server."
+    if (process.env.NODE_ENV === "production") {
+      await verifyProductionSchemaReadiness();
+    } else {
+      try {
+        await verifyProductionSchemaReadiness();
+      } catch (readinessError: any) {
+        console.warn(
+          "[Stage 4 Readiness] Schema check failed during non-production startup; Stage 4 routes will return 503 stage4_schema_not_ready until migrations 008-010 are applied:",
+          readinessError?.message || readinessError
         );
       }
     }
@@ -1081,11 +1379,21 @@ async function startServer() {
       app.use(vite.middlewares);
     }
 
-    const portArgIdx = process.argv.indexOf("--port");
-    const cliPort =
-      portArgIdx !== -1 && process.argv[portArgIdx + 1]
-        ? Number(process.argv[portArgIdx + 1])
-        : undefined;
+    let cliPort: number | undefined;
+    for (let i = 0; i < process.argv.length; i++) {
+      const arg = process.argv[i];
+      if (arg === "--port" && process.argv[i + 1]) {
+        const parsed = Number(process.argv[i + 1]);
+        if (Number.isInteger(parsed) && parsed > 0) {
+          cliPort = parsed;
+        }
+      } else if (arg.startsWith("--port=")) {
+        const parsed = Number(arg.slice("--port=".length));
+        if (Number.isInteger(parsed) && parsed > 0) {
+          cliPort = parsed;
+        }
+      }
+    }
     const port = cliPort || Number(process.env.PORT || SERVER_CONFIG.PORT || 3000);
     app.listen(port, "0.0.0.0", () => {
       console.log("=== Server Started Successfully ===");

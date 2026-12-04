@@ -56,6 +56,26 @@ export interface SchemaVerificationResult {
   };
   transactionsIndexes: string[];
   readyForStage3B: boolean;
+  stage4Tables: {
+    savingsGoalsExists: boolean;
+    savingsGoalContributionsExists: boolean;
+    recurringExpenseRulesExists: boolean;
+    upcomingExpensesExists: boolean;
+  };
+  transactionsOwnership: {
+    userIdNotNull: boolean;
+    hasIdUserUnique: boolean;
+    hasIdUserTypeUnique: boolean;
+  };
+  contributionsImmutabilityTriggerExists: boolean;
+  reversalTransactionLinksReady: boolean;
+  reversalTransactionLinks: {
+    columnsExist: boolean;
+    hasUniqueReversalTxConstraint: boolean;
+    hasCompositeFkToTransactions: boolean;
+    fkOnDeleteRestrict: boolean;
+  };
+  readyForStage4: boolean;
 }
 
 export function resolveMigrationsDir(customDir?: string): string {
@@ -93,7 +113,18 @@ async function inspectBaselineState(client: QueryClientLike) {
     `SELECT table_name
      FROM information_schema.tables
      WHERE table_schema = 'public'
-       AND table_name IN ('users', 'transactions', 'notifications', 'user_limits', 'monthly_category_budgets', 'schema_migrations')`
+       AND table_name IN (
+         'users',
+         'transactions',
+         'notifications',
+         'user_limits',
+         'monthly_category_budgets',
+         'savings_goals',
+         'savings_goal_contributions',
+         'recurring_expense_rules',
+         'upcoming_expenses',
+         'schema_migrations'
+       )`
   );
   const tableSet = new Set(tablesRes.rows.map((r) => String(r.table_name)));
 
@@ -127,6 +158,10 @@ async function inspectBaselineState(client: QueryClientLike) {
     hasNotifications: tableSet.has("notifications"),
     hasUserLimits: tableSet.has("user_limits"),
     hasMonthlyBudgets: tableSet.has("monthly_category_budgets"),
+    hasSavingsGoals: tableSet.has("savings_goals"),
+    hasSavingsGoalContributions: tableSet.has("savings_goal_contributions"),
+    hasRecurringExpenseRules: tableSet.has("recurring_expense_rules"),
+    hasUpcomingExpenses: tableSet.has("upcoming_expenses"),
     hasSchemaMigrations: tableSet.has("schema_migrations"),
     usersActiveExists,
     transactionsDateType,
@@ -432,11 +467,213 @@ export async function verifyDatabaseSchema(
     transactionsIndexes = txIdxRes.rows.map((r) => String(r.indexname));
   }
 
+  let transactionsOwnership = {
+    userIdNotNull: false,
+    hasIdUserUnique: false,
+    hasIdUserTypeUnique: false,
+  };
+
+  if (baseline.hasTransactions) {
+    const txUserAttrRes = await client.query(
+      `SELECT a.attnotnull
+       FROM pg_attribute a
+       WHERE a.attrelid = 'public.transactions'::regclass
+         AND a.attname = 'user_id'
+         AND NOT a.attisdropped`
+    );
+    if (txUserAttrRes.rows.length > 0) {
+      transactionsOwnership.userIdNotNull = Boolean(txUserAttrRes.rows[0].attnotnull);
+    }
+
+    const txConRes = await client.query(
+      `SELECT c.conname, c.contype, c.condeferrable, c.condeferred,
+         (
+           SELECT array_agg(a.attname::text ORDER BY k.ord)
+           FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
+           JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+         ) AS columns
+       FROM pg_constraint c
+       WHERE c.conrelid = 'public.transactions'::regclass
+         AND c.contype IN ('u', 'p')
+         AND NOT c.condeferrable
+         AND NOT c.condeferred`
+    );
+    for (const row of txConRes.rows) {
+      if (row.condeferrable === true || row.condeferred === true) {
+        continue;
+      }
+      const colsRaw = row.columns;
+      const cols: string[] = Array.isArray(colsRaw)
+        ? colsRaw.map((c: unknown) => String(c))
+        : typeof colsRaw === "string"
+        ? colsRaw
+            .replace(/^\{|\}$/g, "")
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+      if (cols.length === 2 && cols[0] === "id" && cols[1] === "user_id") {
+        transactionsOwnership.hasIdUserUnique = true;
+      } else if (
+        cols.length === 3 &&
+        cols[0] === "id" &&
+        cols[1] === "user_id" &&
+        cols[2] === "type"
+      ) {
+        transactionsOwnership.hasIdUserTypeUnique = true;
+      }
+    }
+  }
+
+  const normalizePgNameArray = (raw: unknown): string[] => {
+    if (Array.isArray(raw)) {
+      return raw.map((c) => String(c));
+    }
+    if (typeof raw === "string") {
+      return raw
+        .replace(/^\{|\}$/g, "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    return [];
+  };
+
+  let contributionsImmutabilityTriggerExists = false;
+  const reversalTransactionLinks = {
+    columnsExist: false,
+    hasUniqueReversalTxConstraint: false,
+    hasCompositeFkToTransactions: false,
+    fkOnDeleteRestrict: false,
+  };
+  let reversalTransactionLinksReady = false;
+
+  if (baseline.hasSavingsGoalContributions) {
+    const trigRes = await client.query(
+      `SELECT t.tgname, t.tgenabled
+       FROM pg_trigger t
+       WHERE t.tgrelid = 'public.savings_goal_contributions'::regclass
+         AND NOT t.tgisinternal
+         AND t.tgname = 'trg_goal_contrib_immutable'
+         AND t.tgenabled IN ('O', 'A')`
+    );
+    contributionsImmutabilityTriggerExists = trigRes.rows.some(
+      (r) =>
+        String(r.tgname) === "trg_goal_contrib_immutable" &&
+        (String(r.tgenabled) === "O" || String(r.tgenabled) === "A")
+    );
+
+    const revColRes = await client.query(
+      `SELECT column_name
+       FROM information_schema.columns
+       WHERE table_schema = 'public'
+         AND table_name = 'savings_goal_contributions'
+         AND column_name IN ('reversal_transaction_id', 'reversal_tx_type')`
+    );
+    const revCols = new Set(revColRes.rows.map((r) => String(r.column_name)));
+    reversalTransactionLinks.columnsExist =
+      revCols.has("reversal_transaction_id") && revCols.has("reversal_tx_type");
+
+    const revConRes = await client.query(
+      `SELECT c.conname,
+              c.contype,
+              c.confdeltype,
+              c.condeferrable,
+              c.condeferred,
+              rn.nspname AS referenced_schema,
+              rc.relname AS referenced_table,
+              (
+                SELECT array_agg(a.attname::text ORDER BY k.ord)
+                FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
+                JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+              ) AS local_columns,
+              CASE
+                WHEN c.confrelid <> 0 AND c.confkey IS NOT NULL THEN (
+                  SELECT array_agg(a.attname::text ORDER BY k.ord)
+                  FROM unnest(c.confkey) WITH ORDINALITY AS k(attnum, ord)
+                  JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.attnum
+                )
+                ELSE NULL
+              END AS referenced_columns
+       FROM pg_constraint c
+       LEFT JOIN pg_class rc ON rc.oid = c.confrelid
+       LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+       WHERE c.conrelid = 'public.savings_goal_contributions'::regclass
+         AND c.contype IN ('f', 'u')
+         AND NOT c.condeferrable
+         AND NOT c.condeferred
+       ORDER BY c.conname`
+    );
+
+    for (const row of revConRes.rows) {
+      if (row.condeferrable === true || row.condeferred === true) {
+        continue;
+      }
+      const contype = String(row.contype);
+      const localCols = normalizePgNameArray(row.local_columns);
+      const refCols = normalizePgNameArray(row.referenced_columns);
+      const refSchema =
+        row.referenced_schema !== null && row.referenced_schema !== undefined
+          ? String(row.referenced_schema)
+          : "";
+      const refTable =
+        row.referenced_table !== null && row.referenced_table !== undefined
+          ? String(row.referenced_table)
+          : "";
+
+      if (
+        contype === "u" &&
+        localCols.length === 1 &&
+        localCols[0] === "reversal_transaction_id"
+      ) {
+        reversalTransactionLinks.hasUniqueReversalTxConstraint = true;
+      }
+
+      if (
+        contype === "f" &&
+        (refSchema === "public" || refSchema === "") &&
+        refTable === "transactions" &&
+        localCols.length === 3 &&
+        localCols[0] === "reversal_transaction_id" &&
+        localCols[1] === "user_id" &&
+        localCols[2] === "reversal_tx_type" &&
+        refCols.length === 3 &&
+        refCols[0] === "id" &&
+        refCols[1] === "user_id" &&
+        refCols[2] === "type"
+      ) {
+        reversalTransactionLinks.hasCompositeFkToTransactions = true;
+        if (String(row.confdeltype) === "r") {
+          reversalTransactionLinks.fkOnDeleteRestrict = true;
+        }
+      }
+    }
+
+    reversalTransactionLinksReady =
+      reversalTransactionLinks.columnsExist &&
+      reversalTransactionLinks.hasUniqueReversalTxConstraint &&
+      reversalTransactionLinks.hasCompositeFkToTransactions &&
+      reversalTransactionLinks.fkOnDeleteRestrict &&
+      transactionsOwnership.hasIdUserTypeUnique;
+  }
+
   const readyForStage3B =
     baseline.hasUsers &&
     baseline.hasTransactions &&
     categoryColInfo.exists &&
     baseline.hasMonthlyBudgets;
+
+  const readyForStage4 =
+    readyForStage3B &&
+    transactionsOwnership.userIdNotNull &&
+    transactionsOwnership.hasIdUserUnique &&
+    transactionsOwnership.hasIdUserTypeUnique &&
+    baseline.hasSavingsGoals &&
+    baseline.hasSavingsGoalContributions &&
+    baseline.hasRecurringExpenseRules &&
+    baseline.hasUpcomingExpenses &&
+    contributionsImmutabilityTriggerExists &&
+    reversalTransactionLinksReady;
 
   return {
     schemaMigrationsExists: baseline.hasSchemaMigrations,
@@ -456,6 +693,17 @@ export async function verifyDatabaseSchema(
     },
     transactionsIndexes,
     readyForStage3B,
+    stage4Tables: {
+      savingsGoalsExists: baseline.hasSavingsGoals,
+      savingsGoalContributionsExists: baseline.hasSavingsGoalContributions,
+      recurringExpenseRulesExists: baseline.hasRecurringExpenseRules,
+      upcomingExpensesExists: baseline.hasUpcomingExpenses,
+    },
+    transactionsOwnership,
+    contributionsImmutabilityTriggerExists,
+    reversalTransactionLinksReady,
+    reversalTransactionLinks,
+    readyForStage4,
   };
 }
 

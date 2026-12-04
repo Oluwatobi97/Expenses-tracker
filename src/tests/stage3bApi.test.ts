@@ -207,129 +207,137 @@ describe("Stage 3B HTTP API integration & regression tests", () => {
     assert.equal(delAgain.status, 404);
   });
 
-  it("persists, defaults, preserves, and updates transaction categories while preserving limits and Safe-to-Spend", async () => {
-    const token = signToken(15, "chris@example.com");
-
-    // Set a monthly limit of 1000 to verify limit alert regression still triggers
-    const limitRes = await apiRequest("/api/user-limits/15", {
-      method: "POST",
-      token,
-      body: {
-        daily_limit: null,
-        monthly_limit: 1000,
-        daily_limit_enabled: false,
-        monthly_limit_enabled: true,
-      },
+  it("persists, defaults, preserves, and updates transaction categories while preserving limits and Safe-to-Spend", async (t) => {
+    t.mock.timers.enable({
+      apis: ["Date"],
+      now: new Date(2026, 10, 25, 12, 0, 0),
     });
-    assert.equal(limitRes.status, 200);
+    try {
+      const token = signToken(15, "chris@example.com");
 
-    // POST income with category
-    const incRes = await apiRequest("/api/transactions", {
-      method: "POST",
-      token,
-      body: {
-        type: "income",
-        amount: 5000,
-        date: "2026-11-25",
-        description: "November Salary",
-        category: "salary",
-      },
-    });
-    assert.equal(incRes.status, 201);
-    assert.equal(incRes.data.category, "Salary");
+      // Set a monthly limit of 1000 to verify limit alert regression still triggers
+      const limitRes = await apiRequest("/api/user-limits/15", {
+        method: "POST",
+        token,
+        body: {
+          daily_limit: null,
+          monthly_limit: 1000,
+          daily_limit_enabled: false,
+          monthly_limit_enabled: true,
+        },
+      });
+      assert.equal(limitRes.status, 200);
 
-    // POST expense without category defaults to Uncategorized
-    const uncatRes = await apiRequest("/api/transactions", {
-      method: "POST",
-      token,
-      body: {
-        type: "expense",
-        amount: 1200,
-        date: "2026-11-25",
-        description: "Market Run",
-      },
-    });
-    assert.equal(uncatRes.status, 201);
-    assert.equal(uncatRes.data.category, "Uncategorized");
+      // POST income with category
+      const incRes = await apiRequest("/api/transactions", {
+        method: "POST",
+        token,
+        body: {
+          type: "income",
+          amount: 5000,
+          date: "2026-11-25",
+          description: "November Salary",
+          category: "salary",
+        },
+      });
+      assert.equal(incRes.status, 201);
+      assert.equal(incRes.data.category, "Salary");
 
-    // POST with invalid empty category returns 400
-    const badCatRes = await apiRequest("/api/transactions", {
-      method: "POST",
-      token,
-      body: {
-        type: "expense",
-        amount: 50,
-        date: "2026-11-25",
-        description: "Invalid",
-        category: "   ",
-      },
-    });
-    assert.equal(badCatRes.status, 400);
+      // POST expense without category defaults to Uncategorized
+      const uncatRes = await apiRequest("/api/transactions", {
+        method: "POST",
+        token,
+        body: {
+          type: "expense",
+          amount: 1200,
+          date: "2026-11-25",
+          description: "Market Run",
+        },
+      });
+      assert.equal(uncatRes.status, 201);
+      assert.equal(uncatRes.data.category, "Uncategorized");
 
-    // PUT updating category to Food
-    const txId = uncatRes.data.id;
-    const putWithCat = await apiRequest(`/api/transactions/${txId}`, {
-      method: "PUT",
-      token,
-      body: {
-        type: "expense",
-        amount: 1200,
-        date: "2026-11-25",
-        description: "Market Run",
-        category: "food",
-      },
-    });
-    assert.equal(putWithCat.status, 200);
-    assert.equal(putWithCat.data.category, "Food");
+      // POST with invalid empty category returns 400
+      const badCatRes = await apiRequest("/api/transactions", {
+        method: "POST",
+        token,
+        body: {
+          type: "expense",
+          amount: 50,
+          date: "2026-11-25",
+          description: "Invalid",
+          category: "   ",
+        },
+      });
+      assert.equal(badCatRes.status, 400);
 
-    // PUT omitting category preserves "Food"
-    const putWithoutCat = await apiRequest(`/api/transactions/${txId}`, {
-      method: "PUT",
-      token,
-      body: {
-        type: "expense",
-        amount: 1250,
-        date: "2026-11-25",
-        description: "Market Run Updated",
-      },
-    });
-    assert.equal(putWithoutCat.status, 200);
-    assert.equal(putWithoutCat.data.category, "Food");
-    assert.equal(putWithoutCat.data.amount, 1250);
+      // PUT updating category to Food
+      const txId = uncatRes.data.id;
+      const putWithCat = await apiRequest(`/api/transactions/${txId}`, {
+        method: "PUT",
+        token,
+        body: {
+          type: "expense",
+          amount: 1200,
+          date: "2026-11-25",
+          description: "Market Run",
+          category: "food",
+        },
+      });
+      assert.equal(putWithCat.status, 200);
+      assert.equal(putWithCat.data.category, "Food");
 
-    // GET transactions includes category and Safe-to-Spend math remains exact
-    const listRes = await apiRequest("/api/transactions/15", { token });
-    assert.equal(listRes.status, 200);
-    assert.equal(listRes.data.length, 2);
-    for (const row of listRes.data) {
-      assert.ok(typeof row.category === "string" && row.category.length > 0);
+      // PUT omitting category preserves "Food"
+      const putWithoutCat = await apiRequest(`/api/transactions/${txId}`, {
+        method: "PUT",
+        token,
+        body: {
+          type: "expense",
+          amount: 1250,
+          date: "2026-11-25",
+          description: "Market Run Updated",
+        },
+      });
+      assert.equal(putWithoutCat.status, 200);
+      assert.equal(putWithoutCat.data.category, "Food");
+      assert.equal(putWithoutCat.data.amount, 1250);
+
+      // GET transactions includes category and Safe-to-Spend math remains exact
+      const listRes = await apiRequest("/api/transactions/15", { token });
+      assert.equal(listRes.status, 200);
+      assert.equal(listRes.data.length, 2);
+      for (const row of listRes.data) {
+        assert.ok(typeof row.category === "string" && row.category.length > 0);
+      }
+      const totals = calculateTotals(listRes.data);
+      assert.equal(totals.income, 5000);
+      assert.equal(totals.expenses, 1250);
+      assert.equal(totals.savings, 0);
+      assert.equal(totals.balance, 3750);
+
+      // Verify limit alert notification was generated by expense exceeding 1000
+      const notifsRes = await apiRequest("/api/notifications/user/15", { token });
+      assert.equal(notifsRes.status, 200);
+      assert.ok(notifsRes.data.length >= 1);
+
+      // Verify 3-hour edit window still blocks expired edits
+      await pool.query("SELECT * FROM transactions WHERE id = $1", [txId]);
+      // Mutate created_at in mock DB via another expired timestamp check? Let's test invalid ID & non-owner instead cleanly:
+      const otherToken = signToken(99, "other@example.com");
+      const nonOwnerPut = await apiRequest(`/api/transactions/${txId}`, {
+        method: "PUT",
+        token: otherToken,
+        body: {
+          type: "expense",
+          amount: 1250,
+          date: "2026-11-25",
+          description: "Hijack",
+        },
+      });
+      assert.equal(nonOwnerPut.status, 403);
+    } finally {
+      t.mock.timers.reset();
     }
-    const totals = calculateTotals(listRes.data);
-    assert.equal(totals.income, 5000);
-    assert.equal(totals.expenses, 1250);
-    assert.equal(totals.savings, 0);
-    assert.equal(totals.balance, 3750);
-
-    // Verify limit alert notification was generated by expense exceeding 1000
-    const notifsRes = await apiRequest("/api/notifications/user/15", { token });
-    assert.equal(notifsRes.status, 200);
-    assert.ok(notifsRes.data.length >= 1);
-
-    // Verify 3-hour edit window still blocks expired edits
-    await pool.query("SELECT * FROM transactions WHERE id = $1", [txId]);
-    // Mutate created_at in mock DB via another expired timestamp check? Let's test invalid ID & non-owner instead cleanly:
-    const otherToken = signToken(99, "other@example.com");
-    const nonOwnerPut = await apiRequest(`/api/transactions/${txId}`, {
-      method: "PUT",
-      token: otherToken,
-      body: {
-        type: "expense",
-        amount: 1250,
-        date: "2026-11-25",
-        description: "Hijack",
-      },
-    });
-    assert.equal(nonOwnerPut.status, 403);
   });
 
   it("protects /api/admin/schema-status with admin role check", async () => {
@@ -341,5 +349,74 @@ describe("Stage 3B HTTP API integration & regression tests", () => {
       token: userToken,
     });
     assert.equal(nonAdmin.status, 403);
+  });
+
+  it("validates PostgreSQL INT4 bounds (1..2147483647) before DB queries on /api/budgets/:id and legacy integer routes", async () => {
+    const adminToken = signToken(1, "victortobi2000@gmail.com");
+
+    const invalidIds = ["0", "-1", "abc", "1.5", "1e2", "2147483648", "9999999999"];
+    for (const badId of invalidIds) {
+      const putBudget = await apiRequest(`/api/budgets/${badId}`, {
+        method: "PUT",
+        token: adminToken,
+        body: { planned_amount: 5000 },
+      });
+      assert.equal(putBudget.status, 400, `Expected 400 for PUT /api/budgets/${badId}`);
+
+      const delBudget = await apiRequest(`/api/budgets/${badId}`, {
+        method: "DELETE",
+        token: adminToken,
+      });
+      assert.equal(delBudget.status, 400, `Expected 400 for DELETE /api/budgets/${badId}`);
+
+      assert.equal(
+        (await apiRequest(`/api/transactions/${badId}`, { token: adminToken })).status,
+        400
+      );
+      assert.equal(
+        (
+          await apiRequest(`/api/transactions/user/${badId}`, {
+            method: "DELETE",
+            token: adminToken,
+          })
+        ).status,
+        400
+      );
+      assert.equal(
+        (
+          await apiRequest(`/api/notifications/${badId}/read`, {
+            method: "PUT",
+            token: adminToken,
+          })
+        ).status,
+        400
+      );
+      assert.equal(
+        (
+          await apiRequest(`/api/notifications/user/${badId}`, {
+            token: adminToken,
+          })
+        ).status,
+        400
+      );
+      assert.equal(
+        (await apiRequest(`/api/user-limits/${badId}`, { token: adminToken })).status,
+        400
+      );
+    }
+
+    // Valid MAX_PG_INT4 boundary passes validation cleanly (returns 404 when not found, never 400/500)
+    const maxPut = await apiRequest("/api/budgets/2147483647", {
+      method: "PUT",
+      token: adminToken,
+      body: { planned_amount: 5000 },
+    });
+    assert.equal(maxPut.status, 404);
+
+    const maxDel = await apiRequest("/api/budgets/2147483647", {
+      method: "DELETE",
+      token: adminToken,
+    });
+    assert.equal(maxDel.status, 404);
   });
 });

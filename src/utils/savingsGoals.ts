@@ -4,11 +4,13 @@ import {
   CurrencyGoalTotal,
   SavingsGoal,
   SavingsGoalContribution,
+  SavingsGoalContributionLedgerEntry,
   SavingsGoalProgressResult,
   SavingsGoalStatus,
   SavingsGoalsCurrencySummary,
   SuggestedMonthlyContributionResult,
   SupportedCurrency,
+  Transaction,
   WithdrawalValidationResult,
 } from "../types/index.js";
 import { CurrencyRateOptions, resolveCurrencyRate } from "./budgetPlan.js";
@@ -70,32 +72,64 @@ export function parseCanonicalGoalDate(
   return { year, month, day, key: trimmed };
 }
 
-function normalizeCurrencyCode(currency: unknown): string {
+const SUPPORTED_GOAL_CURRENCIES: ReadonlySet<string> = new Set([
+  "NGN",
+  "USD",
+  "EUR",
+  "GBP",
+]);
+
+function normalizeSupportedGoalCurrency(
+  currency: unknown
+): SupportedCurrency | null {
   if (typeof currency !== "string") {
-    return "";
+    return null;
   }
-  return currency.trim().toUpperCase();
+  const normalized = currency.trim().toUpperCase();
+  if (!SUPPORTED_GOAL_CURRENCIES.has(normalized)) {
+    return null;
+  }
+  return normalized as SupportedCurrency;
+}
+
+function parseStrictNumber(value: unknown): number | null {
+  if (
+    typeof value === "boolean" ||
+    value === null ||
+    value === undefined ||
+    (typeof value === "string" && value.trim() === "")
+  ) {
+    return null;
+  }
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) {
+    return null;
+  }
+  return numeric;
 }
 
 /**
  * Calculate the net goal balance (Deposits - Withdrawals) using minor-unit integer arithmetic.
- * Negative net balances are never permitted as a valid state and return unavailable.
+ * Rejects malformed ledgers (non-arrays, non-object entries, unknown entry types,
+ * or non-positive/invalid amounts) and negative net balances explicitly.
  */
 export function calculateContributionBalance(
   contributions: ReadonlyArray<Partial<SavingsGoalContribution>>,
   goalId?: number
 ): ContributionBalanceResult {
+  const makeInvalidLedger = (): ContributionBalanceResult => ({
+    available: false,
+    current_amount: 0,
+    total_deposits: 0,
+    total_withdrawals: 0,
+    contribution_count: 0,
+    deposit_count: 0,
+    withdrawal_count: 0,
+    unavailable_reason: "invalid_ledger",
+  });
+
   if (!Array.isArray(contributions)) {
-    return {
-      available: false,
-      current_amount: 0,
-      total_deposits: 0,
-      total_withdrawals: 0,
-      contribution_count: 0,
-      deposit_count: 0,
-      withdrawal_count: 0,
-      unavailable_reason: "invalid_ledger",
-    };
+    return makeInvalidLedger();
   }
 
   let depositMinor = 0;
@@ -104,25 +138,38 @@ export function calculateContributionBalance(
   let withdrawalCount = 0;
 
   for (const entry of contributions) {
-    if (!entry) continue;
-    if (
-      goalId !== undefined &&
-      entry.goal_id !== undefined &&
-      Number(entry.goal_id) !== goalId
-    ) {
-      continue;
+    if (!entry || typeof entry !== "object") {
+      return makeInvalidLedger();
     }
 
-    const rawAmount = Number(entry.amount);
+    if (goalId !== undefined) {
+      const entryGoalId = parseStrictNumber(entry.goal_id);
+      if (
+        entryGoalId === null ||
+        !Number.isInteger(entryGoalId) ||
+        entryGoalId !== goalId
+      ) {
+        continue;
+      }
+    }
+
+    if (entry.entry_type !== "deposit" && entry.entry_type !== "withdrawal") {
+      return makeInvalidLedger();
+    }
+
+    const rawAmount = parseStrictNumber(entry.amount);
+    if (rawAmount === null || rawAmount <= 0) {
+      return makeInvalidLedger();
+    }
     const amountMinor = toMinorUnits(rawAmount);
-    if (!Number.isFinite(rawAmount) || amountMinor <= 0) {
-      continue;
+    if (amountMinor <= 0) {
+      return makeInvalidLedger();
     }
 
     if (entry.entry_type === "deposit") {
       depositMinor += amountMinor;
       depositCount += 1;
-    } else if (entry.entry_type === "withdrawal") {
+    } else {
       withdrawalMinor += amountMinor;
       withdrawalCount += 1;
     }
@@ -167,19 +214,37 @@ export function calculateGoalProgress(
   goal: Pick<SavingsGoal, "id" | "target_amount" | "currency" | "status">,
   contributions: ReadonlyArray<Partial<SavingsGoalContribution>>
 ): SavingsGoalProgressResult {
-  const currency = normalizeCurrencyCode(goal.currency) || "NGN";
-  const rawTarget = Number(goal.target_amount);
-  const targetMinor = toMinorUnits(rawTarget);
-  const isArchived = goal.status === "archived";
+  const currency = normalizeSupportedGoalCurrency(goal?.currency);
+  const isArchived = goal?.status === "archived";
+  const rawTarget = parseStrictNumber(goal?.target_amount);
+  const targetMinor = rawTarget !== null ? toMinorUnits(rawTarget) : 0;
+
+  if (!currency) {
+    return {
+      available: false,
+      goal_id: goal?.id ?? 0,
+      currency: "",
+      target_amount: rawTarget !== null ? Math.max(0, rawTarget) : 0,
+      current_amount: 0,
+      total_deposits: 0,
+      total_withdrawals: 0,
+      remaining_to_target: 0,
+      progress_percentage: null,
+      is_goal_reached: false,
+      contribution_count: 0,
+      is_archived: isArchived,
+      unavailable_reason: "invalid_currency",
+    };
+  }
 
   const balance = calculateContributionBalance(contributions, goal.id);
 
-  if (!Number.isFinite(rawTarget) || targetMinor <= 0) {
+  if (rawTarget === null || targetMinor <= 0) {
     return {
       available: false,
       goal_id: goal.id,
       currency,
-      target_amount: Number.isFinite(rawTarget) ? Math.max(0, rawTarget) : 0,
+      target_amount: rawTarget !== null ? Math.max(0, rawTarget) : 0,
       current_amount: balance.current_amount,
       total_deposits: balance.total_deposits,
       total_withdrawals: balance.total_withdrawals,
@@ -206,7 +271,7 @@ export function calculateGoalProgress(
       is_goal_reached: false,
       contribution_count: balance.contribution_count,
       is_archived: isArchived,
-      unavailable_reason: "withdrawals_exceed_deposits",
+      unavailable_reason: balance.unavailable_reason ?? "invalid_ledger",
     };
   }
 
@@ -242,28 +307,37 @@ export function validateGoalWithdrawal(
   options: { goalStatus?: SavingsGoalStatus } = {}
 ): WithdrawalValidationResult {
   if (options.goalStatus === "archived") {
-    const numericBalance = Number(currentBalance);
+    const parsedBal = parseStrictNumber(currentBalance);
     return {
       valid: false,
       requested_amount: null,
-      available_balance: Number.isFinite(numericBalance)
-        ? fromMinorUnits(Math.max(0, toMinorUnits(numericBalance)))
-        : null,
+      available_balance:
+        parsedBal !== null
+          ? fromMinorUnits(Math.max(0, toMinorUnits(parsedBal)))
+          : null,
       remaining_balance_after: null,
       error_code: "goal_archived",
       error: "Cannot withdraw from an archived savings goal.",
     };
   }
 
-  const numericBalance = Number(currentBalance);
-  if (
-    typeof currentBalance === "boolean" ||
-    currentBalance === null ||
-    currentBalance === undefined ||
-    currentBalance === "" ||
-    !Number.isFinite(numericBalance) ||
-    toMinorUnits(numericBalance) < 0
-  ) {
+  if (options.goalStatus === "completed") {
+    const parsedBal = parseStrictNumber(currentBalance);
+    return {
+      valid: false,
+      requested_amount: null,
+      available_balance:
+        parsedBal !== null
+          ? fromMinorUnits(Math.max(0, toMinorUnits(parsedBal)))
+          : null,
+      remaining_balance_after: null,
+      error_code: "goal_completed",
+      error: "Cannot withdraw from a completed savings goal; reopen it first.",
+    };
+  }
+
+  const numericBalance = parseStrictNumber(currentBalance);
+  if (numericBalance === null || toMinorUnits(numericBalance) < 0) {
     return {
       valid: false,
       requested_amount: null,
@@ -277,14 +351,8 @@ export function validateGoalWithdrawal(
   const balanceMinor = toMinorUnits(numericBalance);
   const availableBalance = fromMinorUnits(balanceMinor);
 
-  const numericAmount = Number(requestedAmount);
-  if (
-    typeof requestedAmount === "boolean" ||
-    requestedAmount === null ||
-    requestedAmount === undefined ||
-    requestedAmount === "" ||
-    !Number.isFinite(numericAmount)
-  ) {
+  const numericAmount = parseStrictNumber(requestedAmount);
+  if (numericAmount === null) {
     return {
       valid: false,
       requested_amount: null,
@@ -339,15 +407,18 @@ export interface CalculateSuggestedMonthlyContributionParams {
 
 /**
  * Compute a deterministic mathematical planning estimate:
- *   remaining_to_target / remaining_months
+ *   ceil(remaining_to_target / remaining_months) in integer minor units.
+ * Ceiling division guarantees `remaining_months * suggested_monthly_amount >= remaining_to_target`
+ * and prevents positive remaining targets from ever rounding down to 0.
  * Never divides by zero (same-month target dates use remaining_months = 1).
- * Returns an explicitly typed unavailable result for archived goals, invalid/past
- * target dates, invalid balances/targets, or already-reached goals.
+ * Returns an explicitly typed unavailable result for invalid currencies, archived goals,
+ * invalid/past target dates, invalid balances/targets, or already-reached goals.
  */
 export function calculateSuggestedMonthlyContribution(
   params: CalculateSuggestedMonthlyContributionParams
 ): SuggestedMonthlyContributionResult {
-  const currency = normalizeCurrencyCode(params.currency) || "NGN";
+  const normalizedCurrency = normalizeSupportedGoalCurrency(params?.currency);
+  const resultCurrency = normalizedCurrency ?? "";
 
   const makeUnavailable = (
     reason: NonNullable<SuggestedMonthlyContributionResult["unavailable_reason"]>,
@@ -357,7 +428,7 @@ export function calculateSuggestedMonthlyContribution(
   ): SuggestedMonthlyContributionResult => ({
     available: false,
     is_estimate: true,
-    currency,
+    currency: resultCurrency,
     remaining_to_target: remainingToTarget,
     remaining_months: null,
     suggested_monthly_amount: null,
@@ -366,6 +437,13 @@ export function calculateSuggestedMonthlyContribution(
     message,
   });
 
+  if (!normalizedCurrency) {
+    return makeUnavailable(
+      "invalid_currency",
+      "Goal currency must be a supported currency (NGN, USD, EUR, GBP)."
+    );
+  }
+
   if (params.status === "archived") {
     return makeUnavailable(
       "goal_archived",
@@ -373,16 +451,18 @@ export function calculateSuggestedMonthlyContribution(
     );
   }
 
-  const targetMinor = toMinorUnits(params.targetAmount);
-  if (!Number.isFinite(Number(params.targetAmount)) || targetMinor <= 0) {
+  const rawTarget = parseStrictNumber(params.targetAmount);
+  const targetMinor = rawTarget !== null ? toMinorUnits(rawTarget) : 0;
+  if (rawTarget === null || targetMinor <= 0) {
     return makeUnavailable(
       "invalid_target_amount",
       "Goal target amount must be greater than zero."
     );
   }
 
-  const currentMinor = toMinorUnits(params.currentAmount);
-  if (!Number.isFinite(Number(params.currentAmount)) || currentMinor < 0) {
+  const rawCurrent = parseStrictNumber(params.currentAmount);
+  const currentMinor = rawCurrent !== null ? toMinorUnits(rawCurrent) : -1;
+  if (rawCurrent === null || currentMinor < 0) {
     return makeUnavailable(
       "negative_goal_balance",
       "Goal balance cannot be negative."
@@ -447,12 +527,14 @@ export function calculateSuggestedMonthlyContribution(
     (parsedTarget.year - parsedRef.year) * 12 +
     (parsedTarget.month - parsedRef.month);
   const remainingMonths = Math.max(1, monthDiff);
-  const suggestedMinor = Math.round(remainingMinor / remainingMonths);
+  const quotient = Math.trunc(remainingMinor / remainingMonths);
+  const remainder = remainingMinor % remainingMonths;
+  const suggestedMinor = remainder > 0 ? quotient + 1 : quotient;
 
   return {
     available: true,
     is_estimate: true,
-    currency,
+    currency: normalizedCurrency,
     remaining_to_target: remainingToTarget,
     remaining_months: remainingMonths,
     suggested_monthly_amount: fromMinorUnits(suggestedMinor),
@@ -474,27 +556,51 @@ export function calculateGoalSuggestedMonthlyContribution(
   contributions: ReadonlyArray<Partial<SavingsGoalContribution>>,
   referenceDate: string
 ): SuggestedMonthlyContributionResult {
-  const balance = calculateContributionBalance(contributions, goal.id);
-  if (!balance.available) {
+  const currency = normalizeSupportedGoalCurrency(goal?.currency);
+  if (!currency) {
     return {
       available: false,
       is_estimate: true,
-      currency: normalizeCurrencyCode(goal.currency) || "NGN",
-      remaining_to_target: fromMinorUnits(
-        Math.max(0, toMinorUnits(goal.target_amount))
-      ),
+      currency: "",
+      remaining_to_target: 0,
+      remaining_months: null,
+      suggested_monthly_amount: null,
+      target_date: goal?.target_date ?? null,
+      unavailable_reason: "invalid_currency",
+      message: "Goal currency must be a supported currency (NGN, USD, EUR, GBP).",
+    };
+  }
+
+  const balance = calculateContributionBalance(contributions, goal.id);
+  if (!balance.available) {
+    const rawTarget = parseStrictNumber(goal.target_amount);
+    const targetAmount =
+      rawTarget !== null && toMinorUnits(rawTarget) > 0
+        ? fromMinorUnits(toMinorUnits(rawTarget))
+        : 0;
+    const isInvalidLedger = balance.unavailable_reason === "invalid_ledger";
+
+    return {
+      available: false,
+      is_estimate: true,
+      currency,
+      remaining_to_target: targetAmount,
       remaining_months: null,
       suggested_monthly_amount: null,
       target_date: goal.target_date,
-      unavailable_reason: "negative_goal_balance",
-      message: "Goal ledger balance cannot be negative.",
+      unavailable_reason: isInvalidLedger
+        ? "invalid_ledger"
+        : "negative_goal_balance",
+      message: isInvalidLedger
+        ? "Goal contribution ledger contains invalid entries."
+        : "Goal ledger balance cannot be negative.",
     };
   }
 
   return calculateSuggestedMonthlyContribution({
     targetAmount: goal.target_amount,
     currentAmount: balance.current_amount,
-    currency: goal.currency,
+    currency,
     targetDate: goal.target_date,
     referenceDate,
     status: goal.status,
@@ -502,7 +608,7 @@ export function calculateGoalSuggestedMonthlyContribution(
 }
 
 /**
- * Explicitly convert a goal amount between currencies without silently falling back to 1.
+ * Explicitly convert a goal amount between supported currencies without silently falling back to 1.
  */
 export function convertGoalCurrencyAmount(
   amount: number,
@@ -510,22 +616,26 @@ export function convertGoalCurrencyAmount(
   toCurrency: string,
   options: CurrencyRateOptions = {}
 ): ConvertedAmountResult {
-  const from = normalizeCurrencyCode(fromCurrency);
-  const to = normalizeCurrencyCode(toCurrency);
+  const from = normalizeSupportedGoalCurrency(fromCurrency);
+  const to = normalizeSupportedGoalCurrency(toCurrency);
+  const rawFrom =
+    typeof fromCurrency === "string" ? fromCurrency.trim().toUpperCase() : "";
+  const rawTo =
+    typeof toCurrency === "string" ? toCurrency.trim().toUpperCase() : "";
 
   if (!from || !to) {
     return {
       available: false,
       amount: null,
-      from_currency: from,
-      to_currency: to,
+      from_currency: rawFrom,
+      to_currency: rawTo,
       rate: null,
       unavailable_reason: "invalid_currency",
     };
   }
 
-  const numericAmount = Number(amount);
-  if (!Number.isFinite(numericAmount)) {
+  const numericAmount = parseStrictNumber(amount);
+  if (numericAmount === null) {
     return {
       available: false,
       amount: null,
@@ -564,9 +674,10 @@ export function convertGoalCurrencyAmount(
 }
 
 /**
- * Aggregate savings goals strictly per currency without combining distinct currencies.
+ * Aggregate savings goals strictly per supported currency without combining distinct currencies.
+ * Rejects blank/malformed currencies cleanly without defaulting to NGN.
  * Optionally converts into `displayCurrency` ONLY when explicit conversion rates exist
- * for every non-archived currency bucket.
+ * for every included currency bucket.
  */
 export function summarizeSavingsGoalsByCurrency(
   goals: ReadonlyArray<
@@ -596,14 +707,21 @@ export function summarizeSavingsGoalsByCurrency(
     }
   >();
 
+  let hasInvalidGoalCurrency = false;
+
   for (const goal of safeGoals) {
     if (!goal) continue;
     if (!includeArchived && goal.status === "archived") {
       continue;
     }
 
+    const curr = normalizeSupportedGoalCurrency(goal.currency);
+    if (!curr) {
+      hasInvalidGoalCurrency = true;
+      continue;
+    }
+
     const progress = calculateGoalProgress(goal, safeContributions);
-    const curr = normalizeCurrencyCode(goal.currency) || "NGN";
     let bucket = buckets.get(curr);
     if (!bucket) {
       bucket = {
@@ -645,7 +763,23 @@ export function summarizeSavingsGoalsByCurrency(
     }));
 
   const hasMultipleCurrencies = byCurrency.length > 1;
-  const displayCurrency = options.displayCurrency ?? null;
+  const hasDisplayCurrencyOption = options.displayCurrency !== undefined;
+  const displayCurrency = hasDisplayCurrencyOption
+    ? normalizeSupportedGoalCurrency(options.displayCurrency)
+    : null;
+
+  if (hasInvalidGoalCurrency || (hasDisplayCurrencyOption && !displayCurrency)) {
+    return {
+      by_currency: byCurrency,
+      has_multiple_currencies: hasMultipleCurrencies,
+      display_currency: displayCurrency,
+      total_target_converted: null,
+      total_current_converted: null,
+      total_remaining_converted: null,
+      conversion_unavailable: true,
+      unavailable_reason: "invalid_currency",
+    };
+  }
 
   if (!displayCurrency) {
     return {
@@ -721,3 +855,279 @@ export function summarizeSavingsGoalsByCurrency(
     unavailable_reason: null,
   };
 }
+
+export interface FoldGoalContributionReversalsResult {
+  valid: boolean;
+  activeContributions: SavingsGoalContribution[];
+  reversedIds: Set<number>;
+  unavailableReason: "invalid_ledger" | null;
+}
+
+/**
+ * Fold append-only 'reversal' rows against their target 'deposit' or 'withdrawal' rows
+ * for a savings goal, validating reversal integrity (no self-reversals, no duplicate
+ * reversals, no reversal chains, matching entry_type, amount, currency, goal_id, user_id).
+ */
+export function foldGoalContributionReversals(
+  entries: ReadonlyArray<Partial<SavingsGoalContributionLedgerEntry>>,
+  goalId?: number
+): FoldGoalContributionReversalsResult {
+  const makeInvalid = (): FoldGoalContributionReversalsResult => ({
+    valid: false,
+    activeContributions: [],
+    reversedIds: new Set<number>(),
+    unavailableReason: "invalid_ledger",
+  });
+
+  if (!Array.isArray(entries)) {
+    return makeInvalid();
+  }
+
+  const baseEntriesById = new Map<number, Partial<SavingsGoalContributionLedgerEntry>>();
+  const orderedBaseEntries: Partial<SavingsGoalContributionLedgerEntry>[] = [];
+  const reversals: Partial<SavingsGoalContributionLedgerEntry>[] = [];
+
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") {
+      return makeInvalid();
+    }
+
+    if (goalId !== undefined) {
+      const entryGoalId = parseStrictNumber(entry.goal_id);
+      if (
+        entryGoalId === null ||
+        !Number.isInteger(entryGoalId) ||
+        entryGoalId !== goalId
+      ) {
+        continue;
+      }
+    }
+
+    if (entry.entry_type === "reversal") {
+      reversals.push(entry);
+    } else if (entry.entry_type === "deposit" || entry.entry_type === "withdrawal") {
+      const idNum = parseStrictNumber(entry.id);
+      if (idNum !== null) {
+        if (!Number.isInteger(idNum) || idNum <= 0 || baseEntriesById.has(idNum)) {
+          return makeInvalid();
+        }
+        baseEntriesById.set(idNum, entry);
+      }
+      orderedBaseEntries.push(entry);
+    } else {
+      return makeInvalid();
+    }
+  }
+
+  const reversedIds = new Set<number>();
+
+  for (const rev of reversals) {
+    const targetId = parseStrictNumber(rev.reversed_contribution_id);
+    if (targetId === null || !Number.isInteger(targetId) || targetId <= 0) {
+      return makeInvalid();
+    }
+    const revId = parseStrictNumber(rev.id);
+    if (revId !== null && revId === targetId) {
+      return makeInvalid();
+    }
+    if (reversedIds.has(targetId)) {
+      return makeInvalid();
+    }
+
+    const target = baseEntriesById.get(targetId);
+    if (!target) {
+      return makeInvalid();
+    }
+    if (rev.reversed_entry_type !== target.entry_type) {
+      return makeInvalid();
+    }
+
+    const revAmt = parseStrictNumber(rev.amount);
+    const targetAmt = parseStrictNumber(target.amount);
+    if (
+      revAmt === null ||
+      targetAmt === null ||
+      revAmt <= 0 ||
+      targetAmt <= 0 ||
+      toMinorUnits(revAmt) !== toMinorUnits(targetAmt)
+    ) {
+      return makeInvalid();
+    }
+
+    if (
+      rev.currency !== undefined &&
+      target.currency !== undefined &&
+      String(rev.currency).trim().toUpperCase() !==
+        String(target.currency).trim().toUpperCase()
+    ) {
+      return makeInvalid();
+    }
+
+    if (
+      rev.user_id !== undefined &&
+      target.user_id !== undefined &&
+      Number(rev.user_id) !== Number(target.user_id)
+    ) {
+      return makeInvalid();
+    }
+
+    reversedIds.add(targetId);
+  }
+
+  const activeContributions: SavingsGoalContribution[] = [];
+  for (const entry of orderedBaseEntries) {
+    const entryId = parseStrictNumber(entry.id);
+    if (entryId !== null && reversedIds.has(entryId)) {
+      continue;
+    }
+    activeContributions.push(entry as SavingsGoalContribution);
+  }
+
+  return {
+    valid: true,
+    activeContributions,
+    reversedIds,
+    unavailableReason: null,
+  };
+}
+
+/**
+ * Calculate net goal balance over an append-only ledger that may contain 'reversal' entries.
+ */
+export function calculateContributionBalanceWithReversals(
+  ledgerEntries: ReadonlyArray<Partial<SavingsGoalContributionLedgerEntry>>,
+  goalId?: number
+): ContributionBalanceResult {
+  const folded = foldGoalContributionReversals(ledgerEntries, goalId);
+  if (!folded.valid) {
+    return {
+      available: false,
+      current_amount: 0,
+      total_deposits: 0,
+      total_withdrawals: 0,
+      contribution_count: 0,
+      deposit_count: 0,
+      withdrawal_count: 0,
+      unavailable_reason: "invalid_ledger",
+    };
+  }
+  return calculateContributionBalance(folded.activeContributions, goalId);
+}
+
+/**
+ * Calculate goal progress over an append-only ledger that may contain 'reversal' entries.
+ */
+export function calculateGoalProgressWithReversals(
+  goal: Pick<SavingsGoal, "id" | "target_amount" | "currency" | "status">,
+  ledgerEntries: ReadonlyArray<Partial<SavingsGoalContributionLedgerEntry>>
+): SavingsGoalProgressResult {
+  const folded = foldGoalContributionReversals(ledgerEntries, goal.id);
+  if (!folded.valid) {
+    return calculateGoalProgress(goal, [
+      { goal_id: goal.id, entry_type: "reversal" as any, amount: -1 },
+    ]);
+  }
+  return calculateGoalProgress(goal, folded.activeContributions);
+}
+
+/**
+ * Classify a transaction's income source so reporting can distinguish Stage 4
+ * savings-goal deposit reversal compensations from ordinary earned income without
+ * altering Stage 1-3 Safe-to-Spend math.
+ */
+export function classifyTransactionIncomeSource(
+  tx: Pick<
+    Partial<Transaction>,
+    "id" | "type" | "is_reversal_compensation" | "income_classification"
+  >,
+  reversalTransactionIds?: ReadonlySet<number> | ReadonlyArray<number>
+): "earned_income" | "reversal_compensation" | null {
+  if (!tx || tx.type !== "income") {
+    return null;
+  }
+
+  if (
+    tx.is_reversal_compensation === true ||
+    tx.income_classification === "reversal_compensation"
+  ) {
+    return "reversal_compensation";
+  }
+
+  if (reversalTransactionIds) {
+    const idNum = Number(tx.id);
+    if (Number.isInteger(idNum) && idNum > 0) {
+      if (Array.isArray(reversalTransactionIds)) {
+        if (reversalTransactionIds.includes(idNum)) {
+          return "reversal_compensation";
+        }
+      } else if ((reversalTransactionIds as ReadonlySet<number>).has(idNum)) {
+        return "reversal_compensation";
+      }
+    }
+  }
+
+  return "earned_income";
+}
+
+/**
+ * Aggregate income transactions separately into ordinary earned income and
+ * Stage 4 reversal compensation income using minor-unit integer arithmetic.
+ */
+export function summarizeIncomeClassification(
+  transactions: ReadonlyArray<
+    Pick<
+      Partial<Transaction>,
+      "id" | "type" | "amount" | "is_reversal_compensation" | "income_classification"
+    >
+  >,
+  reversalTransactionIds?: ReadonlySet<number> | ReadonlyArray<number>
+): {
+  ordinary_earned_income: number;
+  reversal_compensation_income: number;
+  total_income_cashflow: number;
+  earned_income_count: number;
+  reversal_compensation_count: number;
+} {
+  const revIdSet = Array.isArray(reversalTransactionIds)
+    ? new Set(reversalTransactionIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0))
+    : reversalTransactionIds;
+
+  let earnedMinor = 0;
+  let reversalMinor = 0;
+  let earnedCount = 0;
+  let reversalCount = 0;
+
+  if (Array.isArray(transactions)) {
+    for (const tx of transactions) {
+      if (!tx || tx.type !== "income") {
+        continue;
+      }
+      const amt = Number(tx.amount);
+      if (!Number.isFinite(amt) || amt <= 0) {
+        continue;
+      }
+      const amtMinor = toMinorUnits(amt);
+      if (amtMinor <= 0) {
+        continue;
+      }
+
+      const classification = classifyTransactionIncomeSource(tx, revIdSet);
+      if (classification === "reversal_compensation") {
+        reversalMinor += amtMinor;
+        reversalCount += 1;
+      } else {
+        earnedMinor += amtMinor;
+        earnedCount += 1;
+      }
+    }
+  }
+
+  return {
+    ordinary_earned_income: fromMinorUnits(earnedMinor),
+    reversal_compensation_income: fromMinorUnits(reversalMinor),
+    total_income_cashflow: fromMinorUnits(earnedMinor + reversalMinor),
+    earned_income_count: earnedCount,
+    reversal_compensation_count: reversalCount,
+  };
+}
+

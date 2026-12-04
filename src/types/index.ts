@@ -20,6 +20,18 @@ export const defaultCategories: Category[] = [
   { id: "11", name: "Vacation Fund", type: "savings" },
 ];
 
+export type TransactionIncomeClassification =
+  | "earned_income"
+  | "reversal_compensation";
+
+export interface IncomeClassificationSummary {
+  ordinary_earned_income: number;
+  reversal_compensation_income: number;
+  total_income_cashflow: number;
+  earned_income_count: number;
+  reversal_compensation_count: number;
+}
+
 export interface Transaction {
   id: string;
   user_id: string;
@@ -30,6 +42,10 @@ export interface Transaction {
   description: string;
   created_at: string;
   updated_at: string;
+  is_reversal_compensation?: boolean;
+  reversal_contribution_id?: number | null;
+  reversed_goal_id?: number | null;
+  income_classification?: TransactionIncomeClassification | null;
 }
 
 export interface User {
@@ -173,6 +189,11 @@ export type SavingsGoalStatus = "active" | "completed" | "archived";
 
 export type SavingsGoalContributionType = "deposit" | "withdrawal";
 
+export type SavingsGoalContributionEntryType =
+  | "deposit"
+  | "withdrawal"
+  | "reversal";
+
 export interface SavingsGoal {
   id: number;
   user_id: number;
@@ -218,12 +239,40 @@ export interface SavingsGoalContribution {
   created_at: string;
 }
 
+export interface SavingsGoalContributionLedgerEntry {
+  id: number;
+  goal_id: number;
+  user_id: number;
+  entry_type: SavingsGoalContributionEntryType;
+  amount: number;
+  currency: SupportedCurrency | string;
+  occurred_on: string;
+  note: string | null;
+  linked_transaction_id: number | null;
+  linked_tx_type: "savings" | "income" | null;
+  reversed_contribution_id: number | null;
+  reversed_entry_type: SavingsGoalContributionType | null;
+  reversal_transaction_id?: number | null;
+  reversal_tx_type?: "income" | "savings" | null;
+  fx_rate_to_ngn: number | null;
+  converted_amount_ngn: number | null;
+  fx_source: string | null;
+  fx_captured_at: string | null;
+  created_at: string;
+  is_reversed?: boolean;
+}
+
 export interface CreateSavingsGoalContributionRequest {
   entry_type: SavingsGoalContributionType;
   amount: number;
+  currency?: SupportedCurrency;
   occurred_on?: string;
   note?: string | null;
   record_transaction?: boolean;
+  confirm_fx_conversion?: boolean;
+  fx_rate_to_ngn?: number;
+  fx_source?: string;
+  converted_amount_ngn?: number;
   transaction_amount_ngn?: number;
 }
 
@@ -244,6 +293,8 @@ export interface ContributionBalanceResult {
 
 export type GoalProgressUnavailableReason =
   | "invalid_target_amount"
+  | "invalid_currency"
+  | "invalid_ledger"
   | "withdrawals_exceed_deposits";
 
 export interface SavingsGoalProgressResult {
@@ -267,6 +318,7 @@ export type WithdrawalValidationErrorCode =
   | "non_positive_amount"
   | "invalid_balance"
   | "exceeds_balance"
+  | "goal_completed"
   | "goal_archived";
 
 export interface WithdrawalValidationResult {
@@ -286,6 +338,8 @@ export type SuggestedMonthlyContributionUnavailableReason =
   | "goal_already_reached"
   | "goal_archived"
   | "invalid_target_amount"
+  | "invalid_currency"
+  | "invalid_ledger"
   | "negative_goal_balance";
 
 export interface SuggestedMonthlyContributionResult {
@@ -336,10 +390,11 @@ export interface SavingsGoalsCurrencySummary {
   unavailable_reason: CurrencyConversionUnavailableReason | null;
 }
 
-export type UpcomingExpenseStatus = "pending" | "paid" | "cancelled";
+export type UpcomingExpenseStatus = "pending" | "paid" | "skipped" | "cancelled";
 
 export type UpcomingExpenseDisplayState =
   | "paid"
+  | "skipped"
   | "cancelled"
   | "overdue"
   | "due_today"
@@ -364,6 +419,11 @@ export interface UpcomingExpense {
   due_date: string;
   status: UpcomingExpenseStatus;
   linked_transaction_id: number | null;
+  linked_tx_type?: "expense" | null;
+  paid_fx_rate_to_ngn?: number | null;
+  paid_amount_ngn?: number | null;
+  fx_source?: string | null;
+  fx_captured_at?: string | null;
   paid_at: string | null;
   notes: string | null;
   created_at: string;
@@ -451,4 +511,40 @@ export interface RecurrenceNextDateResult {
   unavailable_reason: RecurrenceNextDateUnavailableReason | null;
 }
 
+export type UpcomingExpenseSettlementAction = "paid" | "skipped";
 
+export type RecurrenceSettlementUnavailableReason =
+  | "invalid_rule"
+  | "inactive_rule"
+  | "invalid_occurrence"
+  | "rule_occurrence_mismatch"
+  | "occurrence_already_settled"
+  | "invalid_action"
+  | "missing_linked_transaction"
+  | "invalid_paid_at"
+  | "unexpected_linked_transaction"
+  | "invalid_frequency"
+  | "invalid_interval_count"
+  | "invalid_current_date"
+  | "invalid_end_date"
+  | "invalid_anchor_day"
+  | "past_end_date";
+
+export interface SettleRecurringOccurrenceInput {
+  action: UpcomingExpenseSettlementAction;
+  linked_transaction_id?: number | null;
+  paid_at?: string | null;
+}
+
+export interface RecurringSettlementResult {
+  available: boolean;
+  action: UpcomingExpenseSettlementAction | null;
+  settled_occurrence: UpcomingExpense | null;
+  updated_rule: RecurringExpenseRule | null;
+  reached_end_date: boolean;
+  should_generate_next_occurrence: boolean;
+  next_occurrence_due_date: string | null;
+  creates_financial_transaction: boolean;
+  affects_safe_to_spend: boolean;
+  unavailable_reason: RecurrenceSettlementUnavailableReason | null;
+}

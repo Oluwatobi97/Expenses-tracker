@@ -40,8 +40,10 @@ function createFakeMigrationClient(options: {
     hasReversalTransactionColumns?: boolean;
     hasReversalUniqueConstraint?: boolean;
     reversalUniqueDeferrable?: boolean;
+    reversalUniqueValidated?: boolean;
     hasReversalCompositeFk?: boolean;
     reversalFkDeferrable?: boolean;
+    reversalFkValidated?: boolean;
     reversalFkDelType?: "r" | "c" | "a" | "n";
     reversalFkLocalColumns?: string[];
     reversalFkReferencedSchema?: string;
@@ -49,8 +51,15 @@ function createFakeMigrationClient(options: {
     reversalFkReferencedColumns?: string[];
     hasReversalCheckConstraint?: boolean;
     reversalCheckDeferrable?: boolean;
+    reversalCheckValidated?: boolean;
     reversalCheckDefinition?: string;
     hasReversalTxIndex?: boolean;
+    reversalTxIndexSchema?: string;
+    reversalTxIndexTable?: string;
+    reversalTxIndexValid?: boolean;
+    reversalTxIndexReady?: boolean;
+    reversalTxIndexColumns?: string[];
+    reversalTxIndexPredicate?: string | null;
     reversalTxIndexDef?: string;
   };
   initialAppliedMigrations?: Array<{ version: string; checksum: string }>;
@@ -295,6 +304,7 @@ function createFakeMigrationClient(options: {
           confdeltype: string;
           condeferrable: boolean;
           condeferred: boolean;
+          convalidated: boolean;
           definition: string;
           referenced_schema: string | null;
           referenced_table: string | null;
@@ -312,6 +322,7 @@ function createFakeMigrationClient(options: {
             confdeltype: " ",
             condeferrable: Boolean(existing.reversalUniqueDeferrable),
             condeferred: false,
+            convalidated: existing.reversalUniqueValidated ?? true,
             definition: "UNIQUE (reversal_transaction_id)",
             referenced_schema: null,
             referenced_table: null,
@@ -330,6 +341,7 @@ function createFakeMigrationClient(options: {
             confdeltype: existing.reversalFkDelType ?? "r",
             condeferrable: Boolean(existing.reversalFkDeferrable),
             condeferred: false,
+            convalidated: existing.reversalFkValidated ?? true,
             definition:
               "FOREIGN KEY (reversal_transaction_id, user_id, reversal_tx_type) REFERENCES transactions(id, user_id, type) ON DELETE RESTRICT",
             referenced_schema: existing.reversalFkReferencedSchema ?? "public",
@@ -357,6 +369,7 @@ function createFakeMigrationClient(options: {
             confdeltype: " ",
             condeferrable: Boolean(existing.reversalCheckDeferrable),
             condeferred: false,
+            convalidated: existing.reversalCheckValidated ?? true,
             definition:
               existing.reversalCheckDefinition ??
               "CHECK (((((entry_type)::text <> 'reversal'::text) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND (((reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))))",
@@ -367,15 +380,18 @@ function createFakeMigrationClient(options: {
           });
         }
 
-        const filtered = upper.includes("NOT C.CONDEFERRABLE")
+        let filtered = upper.includes("NOT C.CONDEFERRABLE")
           ? rows.filter((r) => !r.condeferrable && !r.condeferred)
           : rows;
+        if (upper.includes("AND C.CONVALIDATED")) {
+          filtered = filtered.filter((r) => r.convalidated);
+        }
         return { rows: filtered, rowCount: filtered.length };
       }
 
       if (
-        upper.includes("FROM PG_INDEXES") &&
-        upper.includes("TABLENAME = 'SAVINGS_GOAL_CONTRIBUTIONS'")
+        upper.includes("FROM PG_INDEX ") &&
+        upper.includes("IDX_GOAL_CONTRIBUTIONS_REVERSAL_TX")
       ) {
         const includeIndex =
           existing.hasReversalTxIndex ??
@@ -383,20 +399,27 @@ function createFakeMigrationClient(options: {
         if (!includeIndex) {
           return { rows: [], rowCount: 0 };
         }
-        return {
-          rows: [
-            {
-              indexname: "idx_goal_contributions_reversal_tx",
-              indexdef:
-                existing.reversalTxIndexDef ??
-                "CREATE INDEX idx_goal_contributions_reversal_tx ON public.savings_goal_contributions USING btree (reversal_transaction_id) WHERE (reversal_transaction_id IS NOT NULL)",
-            },
+        const row = {
+          schemaname: existing.reversalTxIndexSchema ?? "public",
+          tablename: existing.reversalTxIndexTable ?? "savings_goal_contributions",
+          indexname: "idx_goal_contributions_reversal_tx",
+          indisvalid: existing.reversalTxIndexValid ?? true,
+          indisready: existing.reversalTxIndexReady ?? true,
+          indexdef:
+            existing.reversalTxIndexDef ??
+            "CREATE INDEX idx_goal_contributions_reversal_tx ON public.savings_goal_contributions USING btree (reversal_transaction_id) WHERE (reversal_transaction_id IS NOT NULL)",
+          predicate:
+            existing.reversalTxIndexPredicate !== undefined
+              ? existing.reversalTxIndexPredicate
+              : "(reversal_transaction_id IS NOT NULL)",
+          indexed_columns: existing.reversalTxIndexColumns ?? [
+            "reversal_transaction_id",
           ],
-          rowCount: 1,
         };
+        return { rows: [row], rowCount: 1 };
       }
 
-      if (upper.includes("FROM PG_CONSTRAINT") || upper.includes("FROM PG_INDEXES")) {
+      if (upper.includes("FROM PG_CONSTRAINT") || upper.includes("FROM PG_INDEXES") || upper.includes("FROM PG_INDEX ")) {
         return { rows: [], rowCount: 0 };
       }
 
@@ -1126,6 +1149,113 @@ describe("stage 4 migration SQL contracts & schema inspection", () => {
     assert.equal(missingIndexStatus.reversalTransactionLinksReady, false);
     assert.equal(missingIndexStatus.readyForStage4, false);
 
+    // Semantically incorrect CHECK constraints containing all keywords must be rejected
+    const keywordTrapDefinitions = [
+      // 1. Swapped deposit/withdrawal compensation types
+      "CHECK (((((entry_type)::text <> 'reversal'::text) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND (((reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'savings'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'income'::text))))))))",
+      // 2. Normal rows allowed to contain reversal metadata (missing entry_type <> 'reversal' guard)
+      "CHECK (((reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))",
+      // 3. Goal-ledger-only reversals forbidden (reversal_transaction_id IS NULL disallowed on reversals)
+      "CHECK (((((entry_type)::text <> 'reversal'::text) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND (reversal_transaction_id IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))",
+      // 4. Permissive OR tautology containing every keyword
+      "CHECK (((reversal_transaction_id IS NULL) OR (reversal_tx_type IS NULL) OR (reversed_entry_type = 'deposit' AND reversal_tx_type = 'income') OR (reversed_entry_type = 'withdrawal' AND reversal_tx_type = 'savings') OR true))",
+      // 5. Dangling reversal_tx_type allowed when reversal_transaction_id IS NULL
+      "CHECK (((((entry_type)::text <> 'reversal'::text) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND ((reversal_transaction_id IS NULL) OR ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text)))))))",
+    ];
+
+    const stage4BaseSchema = {
+      hasUsers: true,
+      usersActiveExists: true,
+      hasTransactions: true,
+      transactionsDateType: "timestamp with time zone",
+      transactionsCategoryExists: true,
+      transactionsUserIdNotNull: true,
+      transactionsHasIdUserUnique: true,
+      transactionsHasIdUserTypeUnique: true,
+      hasMonthlyBudgets: true,
+      hasSavingsGoals: true,
+      hasSavingsGoalContributions: true,
+      hasRecurringExpenseRules: true,
+      hasUpcomingExpenses: true,
+      contributionsImmutabilityTriggerExists: true,
+      hasReversalTransactionColumns: true,
+    };
+
+    for (const badDef of keywordTrapDefinitions) {
+      const trapClient = createFakeMigrationClient({
+        existingSchema: {
+          ...stage4BaseSchema,
+          reversalCheckDefinition: badDef,
+        },
+      });
+      const trapStatus = await verifyDatabaseSchema(trapClient.client);
+      assert.equal(trapStatus.reversalTransactionLinks.hasConsistencyCheckConstraint, false);
+      assert.equal(trapStatus.reversalTransactionLinksReady, false);
+      assert.equal(trapStatus.readyForStage4, false);
+    }
+
+    // Unvalidated (NOT VALID) and deferrable 010 constraints must fail readiness
+    for (const badConstraintConfig of [
+      { reversalCheckValidated: false },
+      { reversalCheckDeferrable: true },
+      { reversalFkValidated: false },
+      { reversalFkDeferrable: true },
+      { reversalUniqueDeferrable: true },
+    ]) {
+      const invalidConClient = createFakeMigrationClient({
+        existingSchema: {
+          ...stage4BaseSchema,
+          ...badConstraintConfig,
+        },
+      });
+      const invalidConStatus = await verifyDatabaseSchema(invalidConClient.client);
+      assert.equal(invalidConStatus.reversalTransactionLinksReady, false);
+      assert.equal(invalidConStatus.readyForStage4, false);
+    }
+
+    // Missing/empty/invalid/unready/wrong-table/malformed partial index must fail readiness
+    for (const badIndexConfig of [
+      { reversalTxIndexDef: "" },
+      { reversalTxIndexDef: "   " },
+      { reversalTxIndexValid: false },
+      { reversalTxIndexReady: false },
+      { reversalTxIndexSchema: "custom_schema" },
+      { reversalTxIndexTable: "other_table" },
+      { reversalTxIndexColumns: ["user_id"] },
+      { reversalTxIndexColumns: ["reversal_transaction_id", "user_id"] },
+      {
+        reversalTxIndexPredicate: null,
+        reversalTxIndexDef:
+          "CREATE INDEX idx_goal_contributions_reversal_tx ON public.savings_goal_contributions USING btree (reversal_transaction_id)",
+      },
+      {
+        reversalTxIndexPredicate: "(reversal_transaction_id IS NULL)",
+        reversalTxIndexDef:
+          "CREATE INDEX idx_goal_contributions_reversal_tx ON public.savings_goal_contributions USING btree (reversal_transaction_id) WHERE (reversal_transaction_id IS NULL)",
+      },
+      {
+        reversalTxIndexPredicate:
+          "((reversal_transaction_id IS NOT NULL) AND ((entry_type)::text = 'reversal'::text))",
+        reversalTxIndexDef:
+          "CREATE INDEX idx_goal_contributions_reversal_tx ON public.savings_goal_contributions USING btree (reversal_transaction_id) WHERE ((reversal_transaction_id IS NOT NULL) AND ((entry_type)::text = 'reversal'::text))",
+      },
+      {
+        reversalTxIndexDef:
+          "CREATE INDEX idx_goal_contributions_reversal_tx ON public.other_table USING btree (reversal_transaction_id) WHERE (reversal_transaction_id IS NOT NULL)",
+      },
+    ]) {
+      const badIdxClient = createFakeMigrationClient({
+        existingSchema: {
+          ...stage4BaseSchema,
+          ...badIndexConfig,
+        },
+      });
+      const badIdxStatus = await verifyDatabaseSchema(badIdxClient.client);
+      assert.equal(badIdxStatus.reversalTransactionLinks.hasReversalTxIndex, false);
+      assert.equal(badIdxStatus.reversalTransactionLinksReady, false);
+      assert.equal(badIdxStatus.readyForStage4, false);
+    }
+
     // Missing trigger must prevent readyForStage4 while preserving readyForStage3B
     const missingTriggerClient = createFakeMigrationClient({
       existingSchema: {
@@ -1422,5 +1552,74 @@ describe("stage 4 migration SQL contracts & schema inspection", () => {
       dbPool: nonMockPool,
       verifySchema: async () => baseSchema({ readyForStage3B: true, readyForStage4: true }),
     });
+
+    // 7. Injected custom pool without verifySchema override MUST query that custom pool (not global pool)
+    const incompleteFakeCustomPool = createFakeMigrationClient({
+      existingSchema: {
+        hasUsers: true,
+        usersActiveExists: true,
+        hasTransactions: true,
+        transactionsDateType: "timestamp with time zone",
+        transactionsCategoryExists: true,
+        hasMonthlyBudgets: true,
+        hasSavingsGoals: true,
+        hasSavingsGoalContributions: true,
+        hasRecurringExpenseRules: true,
+        hasUpcomingExpenses: true,
+        hasReversalTransactionColumns: false,
+      },
+    });
+    const customPoolWithConnectIncomplete = {
+      query: incompleteFakeCustomPool.client.query.bind(incompleteFakeCustomPool.client),
+      connect: async () => incompleteFakeCustomPool.client,
+    };
+    await assert.rejects(
+      () =>
+        verifyProductionSchemaReadiness({
+          nodeEnv: "development",
+          databaseUrl: "",
+          dbPool: customPoolWithConnectIncomplete,
+        }),
+      /Stage 4/i
+    );
+    assert.ok(
+      incompleteFakeCustomPool.getState().executedSql.length > 0,
+      "Expected verifyProductionSchemaReadiness to execute schema checks against the injected custom pool"
+    );
+
+    const completeFakeCustomPool = createFakeMigrationClient({
+      existingSchema: {
+        hasUsers: true,
+        usersActiveExists: true,
+        hasTransactions: true,
+        transactionsDateType: "timestamp with time zone",
+        transactionsCategoryExists: true,
+        transactionsUserIdNotNull: true,
+        transactionsHasIdUserUnique: true,
+        transactionsHasIdUserTypeUnique: true,
+        hasMonthlyBudgets: true,
+        hasSavingsGoals: true,
+        hasSavingsGoalContributions: true,
+        hasRecurringExpenseRules: true,
+        hasUpcomingExpenses: true,
+        contributionsImmutabilityTriggerExists: true,
+        hasReversalTransactionColumns: true,
+      },
+    });
+    const customPoolWithConnectComplete = {
+      query: completeFakeCustomPool.client.query.bind(completeFakeCustomPool.client),
+      connect: async () => completeFakeCustomPool.client,
+    };
+    await verifyProductionSchemaReadiness({
+      nodeEnv: "production",
+      databaseUrl: "",
+      dbPool: customPoolWithConnectComplete,
+    });
+    assert.ok(
+      completeFakeCustomPool
+        .getState()
+        .executedSql.some((s) => s.includes("chk_goal_contrib_reversal_tx_consistency") || s.includes("pg_constraint")),
+      "Expected injected custom pool to receive catalog queries when default verifier runs"
+    );
   });
 });

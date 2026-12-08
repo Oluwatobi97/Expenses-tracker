@@ -541,6 +541,670 @@ export async function verifyDatabaseSchema(
     return [];
   };
 
+  type SqlScalar = string | number | boolean | null;
+  type SqlExpr =
+    | { kind: "lit"; value: SqlScalar }
+    | { kind: "col"; name: string }
+    | { kind: "array"; items: SqlExpr[] }
+    | { kind: "not"; expr: SqlExpr }
+    | { kind: "and"; left: SqlExpr; right: SqlExpr }
+    | { kind: "or"; left: SqlExpr; right: SqlExpr }
+    | { kind: "is_null"; expr: SqlExpr; negated: boolean }
+    | { kind: "cmp"; op: "=" | "<>"; left: SqlExpr; right: SqlExpr }
+    | { kind: "in_list"; expr: SqlExpr; items: SqlExpr[]; negated: boolean }
+    | {
+        kind: "quantified";
+        op: "=" | "<>";
+        quantifier: "ANY" | "ALL";
+        expr: SqlExpr;
+        items: SqlExpr[];
+      }
+    | {
+        kind: "case";
+        target: SqlExpr | null;
+        branches: Array<{ when: SqlExpr; then: SqlExpr }>;
+        elseExpr: SqlExpr | null;
+      };
+
+  type SqlToken =
+    | { type: "ident"; value: string }
+    | { type: "string"; value: string }
+    | { type: "number"; value: number }
+    | { type: "op"; value: "=" | "<>" | "!=" | "::" }
+    | { type: "punct"; value: "(" | ")" | "[" | "]" | "," | "." };
+
+  const tokenizeSqlExpr = (input: string): SqlToken[] | null => {
+    const tokens: SqlToken[] = [];
+    let i = 0;
+    while (i < input.length) {
+      const ch = input[i];
+      if (/\s/.test(ch)) {
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        let str = "";
+        i += 1;
+        let closed = false;
+        while (i < input.length) {
+          if (input[i] === "'") {
+            if (input[i + 1] === "'") {
+              str += "'";
+              i += 2;
+              continue;
+            }
+            closed = true;
+            i += 1;
+            break;
+          }
+          str += input[i];
+          i += 1;
+        }
+        if (!closed) return null;
+        tokens.push({ type: "string", value: str });
+        continue;
+      }
+      if (input.startsWith("::", i)) {
+        tokens.push({ type: "op", value: "::" });
+        i += 2;
+        continue;
+      }
+      if (input.startsWith("<>", i)) {
+        tokens.push({ type: "op", value: "<>" });
+        i += 2;
+        continue;
+      }
+      if (input.startsWith("!=", i)) {
+        tokens.push({ type: "op", value: "!=" });
+        i += 2;
+        continue;
+      }
+      if (ch === "=") {
+        tokens.push({ type: "op", value: "=" });
+        i += 1;
+        continue;
+      }
+      if (ch === "(" || ch === ")" || ch === "[" || ch === "]" || ch === "," || ch === ".") {
+        tokens.push({ type: "punct", value: ch });
+        i += 1;
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        let j = i;
+        while (j < input.length && /[0-9]/.test(input[j])) j += 1;
+        if (input[j] === "." && /[0-9]/.test(input[j + 1] ?? "")) {
+          j += 1;
+          while (j < input.length && /[0-9]/.test(input[j])) j += 1;
+        }
+        tokens.push({ type: "number", value: Number(input.slice(i, j)) });
+        i = j;
+        continue;
+      }
+      if (ch === '"') {
+        let j = i + 1;
+        let ident = "";
+        let closed = false;
+        while (j < input.length) {
+          if (input[j] === '"') {
+            if (input[j + 1] === '"') {
+              ident += '"';
+              j += 2;
+              continue;
+            }
+            closed = true;
+            j += 1;
+            break;
+          }
+          ident += input[j];
+          j += 1;
+        }
+        if (!closed || !ident) return null;
+        tokens.push({ type: "ident", value: ident });
+        i = j;
+        continue;
+      }
+      if (/[a-zA-Z_]/.test(ch)) {
+        let j = i;
+        while (j < input.length && /[a-zA-Z0-9_]/.test(input[j])) j += 1;
+        tokens.push({ type: "ident", value: input.slice(i, j) });
+        i = j;
+        continue;
+      }
+      return null;
+    }
+    return tokens;
+  };
+
+  const parseSqlBooleanExpr = (rawSql: string, stripLeadingCheck = false): SqlExpr | null => {
+    const tokens = tokenizeSqlExpr(rawSql);
+    if (!tokens || tokens.length === 0) return null;
+
+    let pos = 0;
+    const peek = (): SqlToken | undefined => tokens[pos];
+    const consume = (): SqlToken | undefined => tokens[pos++];
+    const isKeyword = (tok: SqlToken | undefined, kw: string): boolean =>
+      tok?.type === "ident" && tok.value.toUpperCase() === kw;
+    const matchKeyword = (kw: string): boolean => {
+      if (isKeyword(peek(), kw)) {
+        pos += 1;
+        return true;
+      }
+      return false;
+    };
+    const matchPunct = (p: "(" | ")" | "[" | "]" | "," | "."): boolean => {
+      const tok = peek();
+      if (tok?.type === "punct" && tok.value === p) {
+        pos += 1;
+        return true;
+      }
+      return false;
+    };
+    const matchOp = (op: "=" | "<>" | "!=" | "::"): boolean => {
+      const tok = peek();
+      if (tok?.type === "op" && tok.value === op) {
+        pos += 1;
+        return true;
+      }
+      return false;
+    };
+
+    if (stripLeadingCheck) {
+      matchKeyword("CHECK");
+    }
+
+    const skipTypeCast = (): boolean => {
+      const first = peek();
+      if (first?.type !== "ident") return false;
+      consume();
+      if (matchPunct(".")) {
+        if (peek()?.type !== "ident") return false;
+        consume();
+      }
+      // Handle common multi-word PostgreSQL type names (e.g. character varying, double precision)
+      if (isKeyword(first, "CHARACTER") && isKeyword(peek(), "VARYING")) {
+        consume();
+      } else if (isKeyword(first, "DOUBLE") && isKeyword(peek(), "PRECISION")) {
+        consume();
+      } else if (
+        (isKeyword(first, "TIMESTAMP") || isKeyword(first, "TIME")) &&
+        (isKeyword(peek(), "WITH") || isKeyword(peek(), "WITHOUT"))
+      ) {
+        consume();
+        if (isKeyword(peek(), "TIME")) consume();
+        if (isKeyword(peek(), "ZONE")) consume();
+      }
+      if (matchPunct("(")) {
+        let depth = 1;
+        while (pos < tokens.length && depth > 0) {
+          const t = consume();
+          if (t?.type === "punct" && t.value === "(") depth += 1;
+          else if (t?.type === "punct" && t.value === ")") depth -= 1;
+        }
+        if (depth !== 0) return false;
+      }
+      while (matchPunct("[")) {
+        if (!matchPunct("]")) return false;
+      }
+      return true;
+    };
+
+    const parseExpr = (): SqlExpr | null => parseOr();
+
+    const parseOr = (): SqlExpr | null => {
+      let left = parseAnd();
+      if (!left) return null;
+      while (matchKeyword("OR")) {
+        const right = parseAnd();
+        if (!right) return null;
+        left = { kind: "or", left, right };
+      }
+      return left;
+    };
+
+    const parseAnd = (): SqlExpr | null => {
+      let left = parseNot();
+      if (!left) return null;
+      while (matchKeyword("AND")) {
+        const right = parseNot();
+        if (!right) return null;
+        left = { kind: "and", left, right };
+      }
+      return left;
+    };
+
+    const parseNot = (): SqlExpr | null => {
+      if (matchKeyword("NOT")) {
+        const inner = parseNot();
+        if (!inner) return null;
+        return { kind: "not", expr: inner };
+      }
+      return parseComparison();
+    };
+
+    const parseComparison = (): SqlExpr | null => {
+      const lhs = parsePostfix();
+      if (!lhs) return null;
+
+      if (matchKeyword("IS")) {
+        const negated = matchKeyword("NOT");
+        if (matchKeyword("NULL")) {
+          return { kind: "is_null", expr: lhs, negated };
+        }
+        if (matchKeyword("TRUE")) {
+          const eq: SqlExpr = {
+            kind: "cmp",
+            op: "=",
+            left: lhs,
+            right: { kind: "lit", value: true },
+          };
+          return negated ? { kind: "not", expr: eq } : eq;
+        }
+        if (matchKeyword("FALSE")) {
+          const eq: SqlExpr = {
+            kind: "cmp",
+            op: "=",
+            left: lhs,
+            right: { kind: "lit", value: false },
+          };
+          return negated ? { kind: "not", expr: eq } : eq;
+        }
+        return null;
+      }
+
+      if (isKeyword(peek(), "NOT") && isKeyword(tokens[pos + 1], "IN")) {
+        consume();
+        consume();
+        if (!matchPunct("(")) return null;
+        const items: SqlExpr[] = [];
+        do {
+          const item = parseExpr();
+          if (!item) return null;
+          items.push(item);
+        } while (matchPunct(","));
+        if (!matchPunct(")") || items.length === 0) return null;
+        return { kind: "in_list", expr: lhs, items, negated: true };
+      }
+
+      if (matchKeyword("IN")) {
+        if (!matchPunct("(")) return null;
+        const items: SqlExpr[] = [];
+        do {
+          const item = parseExpr();
+          if (!item) return null;
+          items.push(item);
+        } while (matchPunct(","));
+        if (!matchPunct(")") || items.length === 0) return null;
+        return { kind: "in_list", expr: lhs, items, negated: false };
+      }
+
+      const opTok = peek();
+      if (opTok?.type === "op" && (opTok.value === "=" || opTok.value === "<>" || opTok.value === "!=")) {
+        consume();
+        const op: "=" | "<>" = opTok.value === "=" ? "=" : "<>";
+        if (matchKeyword("ANY") || matchKeyword("SOME") || matchKeyword("ALL")) {
+          const prevTok = tokens[pos - 1];
+          const quant: "ANY" | "ALL" = isKeyword(prevTok, "ALL") ? "ALL" : "ANY";
+          if (!matchPunct("(")) return null;
+          const arrExpr = parseExpr();
+          if (!arrExpr || !matchPunct(")")) return null;
+          if (arrExpr.kind !== "array") return null;
+          return {
+            kind: "quantified",
+            op,
+            quantifier: quant,
+            expr: lhs,
+            items: arrExpr.items,
+          };
+        }
+        const rhs = parsePostfix();
+        if (!rhs) return null;
+        return { kind: "cmp", op, left: lhs, right: rhs };
+      }
+
+      return lhs;
+    };
+
+    const parsePostfix = (): SqlExpr | null => {
+      const atom = parsePrimary();
+      if (!atom) return null;
+      while (matchOp("::")) {
+        if (!skipTypeCast()) return null;
+      }
+      return atom;
+    };
+
+    const parsePrimary = (): SqlExpr | null => {
+      if (matchPunct("(")) {
+        const inner = parseExpr();
+        if (!inner || !matchPunct(")")) return null;
+        return inner;
+      }
+      if (matchKeyword("ARRAY")) {
+        if (!matchPunct("[")) return null;
+        const items: SqlExpr[] = [];
+        if (!matchPunct("]")) {
+          do {
+            const item = parseExpr();
+            if (!item) return null;
+            items.push(item);
+          } while (matchPunct(","));
+          if (!matchPunct("]")) return null;
+        }
+        return { kind: "array", items };
+      }
+      if (matchKeyword("CASE")) {
+        let target: SqlExpr | null = null;
+        if (!isKeyword(peek(), "WHEN")) {
+          target = parseExpr();
+          if (!target) return null;
+        }
+        const branches: Array<{ when: SqlExpr; then: SqlExpr }> = [];
+        while (matchKeyword("WHEN")) {
+          const whenExpr = parseExpr();
+          if (!whenExpr || !matchKeyword("THEN")) return null;
+          const thenExpr = parseExpr();
+          if (!thenExpr) return null;
+          branches.push({ when: whenExpr, then: thenExpr });
+        }
+        if (branches.length === 0) return null;
+        let elseExpr: SqlExpr | null = null;
+        if (matchKeyword("ELSE")) {
+          elseExpr = parseExpr();
+          if (!elseExpr) return null;
+        }
+        if (!matchKeyword("END")) return null;
+        return { kind: "case", target, branches, elseExpr };
+      }
+      const tok = peek();
+      if (!tok) return null;
+      if (tok.type === "string") {
+        consume();
+        return { kind: "lit", value: tok.value };
+      }
+      if (tok.type === "number") {
+        consume();
+        return { kind: "lit", value: tok.value };
+      }
+      if (tok.type === "ident") {
+        const upper = tok.value.toUpperCase();
+        if (upper === "TRUE") {
+          consume();
+          return { kind: "lit", value: true };
+        }
+        if (upper === "FALSE") {
+          consume();
+          return { kind: "lit", value: false };
+        }
+        if (upper === "NULL") {
+          consume();
+          return { kind: "lit", value: null };
+        }
+        consume();
+        let colName = tok.value;
+        while (matchPunct(".")) {
+          const nextTok = peek();
+          if (nextTok?.type !== "ident") return null;
+          consume();
+          colName = nextTok.value;
+        }
+        return { kind: "col", name: colName.toLowerCase() };
+      }
+      return null;
+    };
+
+    const ast = parseExpr();
+    if (!ast || pos !== tokens.length) return null;
+    return ast;
+  };
+
+  const sqlAnd = (a: boolean | null, b: boolean | null): boolean | null => {
+    if (a === false || b === false) return false;
+    if (a === true && b === true) return true;
+    return null;
+  };
+
+  const sqlOr = (a: boolean | null, b: boolean | null): boolean | null => {
+    if (a === true || b === true) return true;
+    if (a === false && b === false) return false;
+    return null;
+  };
+
+  const evalSqlValue = (
+    expr: SqlExpr,
+    row: Record<string, SqlScalar>
+  ): SqlScalar | undefined => {
+    switch (expr.kind) {
+      case "lit":
+        return expr.value;
+      case "col":
+        return Object.prototype.hasOwnProperty.call(row, expr.name)
+          ? row[expr.name]
+          : undefined;
+      case "is_null": {
+        const v = evalSqlValue(expr.expr, row);
+        if (v === undefined) return undefined;
+        return expr.negated ? v !== null : v === null;
+      }
+      case "not": {
+        const v = evalSqlValue(expr.expr, row);
+        if (v === undefined) return undefined;
+        if (v === null) return null;
+        if (typeof v !== "boolean") return undefined;
+        return !v;
+      }
+      case "and": {
+        const l = evalSqlValue(expr.left, row);
+        const r = evalSqlValue(expr.right, row);
+        if (l === undefined || r === undefined) return undefined;
+        if (
+          (l !== null && typeof l !== "boolean") ||
+          (r !== null && typeof r !== "boolean")
+        ) {
+          return undefined;
+        }
+        return sqlAnd(l, r);
+      }
+      case "or": {
+        const l = evalSqlValue(expr.left, row);
+        const r = evalSqlValue(expr.right, row);
+        if (l === undefined || r === undefined) return undefined;
+        if (
+          (l !== null && typeof l !== "boolean") ||
+          (r !== null && typeof r !== "boolean")
+        ) {
+          return undefined;
+        }
+        return sqlOr(l, r);
+      }
+      case "cmp": {
+        const l = evalSqlValue(expr.left, row);
+        const r = evalSqlValue(expr.right, row);
+        if (l === undefined || r === undefined) return undefined;
+        if (l === null || r === null) return null;
+        return expr.op === "=" ? l === r : l !== r;
+      }
+      case "in_list": {
+        const target = evalSqlValue(expr.expr, row);
+        if (target === undefined) return undefined;
+        let acc: boolean | null = expr.negated ? true : false;
+        for (const item of expr.items) {
+          const itemVal = evalSqlValue(item, row);
+          if (itemVal === undefined) return undefined;
+          const cmp: boolean | null =
+            target === null || itemVal === null
+              ? null
+              : expr.negated
+              ? target !== itemVal
+              : target === itemVal;
+          acc = expr.negated ? sqlAnd(acc, cmp) : sqlOr(acc, cmp);
+        }
+        return acc;
+      }
+      case "quantified": {
+        const target = evalSqlValue(expr.expr, row);
+        if (target === undefined) return undefined;
+        let acc: boolean | null = expr.quantifier === "ALL" ? true : false;
+        for (const item of expr.items) {
+          const itemVal = evalSqlValue(item, row);
+          if (itemVal === undefined) return undefined;
+          const cmp: boolean | null =
+            target === null || itemVal === null
+              ? null
+              : expr.op === "="
+              ? target === itemVal
+              : target !== itemVal;
+          acc =
+            expr.quantifier === "ALL" ? sqlAnd(acc, cmp) : sqlOr(acc, cmp);
+        }
+        return acc;
+      }
+      case "case": {
+        const targetVal = expr.target ? evalSqlValue(expr.target, row) : undefined;
+        if (expr.target && targetVal === undefined) return undefined;
+        for (const branch of expr.branches) {
+          const whenVal = evalSqlValue(branch.when, row);
+          if (whenVal === undefined) return undefined;
+          const matched = expr.target
+            ? targetVal !== null && whenVal !== null && targetVal === whenVal
+            : whenVal === true;
+          if (matched) {
+            return evalSqlValue(branch.then, row);
+          }
+        }
+        return expr.elseExpr ? evalSqlValue(expr.elseExpr, row) : null;
+      }
+      default:
+        return undefined;
+    }
+  };
+
+  const isValidReversalConsistencyCheckDef = (definition: string): boolean => {
+    if (!definition || !/^\s*CHECK\s*\(/i.test(definition)) {
+      return false;
+    }
+    const ast = parseSqlBooleanExpr(definition, true);
+    if (!ast) return false;
+
+    const evalRow = (
+      entry_type: SqlScalar,
+      reversed_entry_type: SqlScalar,
+      reversal_transaction_id: SqlScalar,
+      reversal_tx_type: SqlScalar
+    ): boolean | null | undefined => {
+      const v = evalSqlValue(ast, {
+        entry_type,
+        reversed_entry_type,
+        reversal_transaction_id,
+        reversal_tx_type,
+      });
+      if (v !== null && typeof v !== "boolean") return undefined;
+      return v;
+    };
+
+    // 1. Valid normal contribution rows (must evaluate strictly to TRUE)
+    for (const normalType of ["deposit", "withdrawal"]) {
+      if (evalRow(normalType, null, null, null) !== true) {
+        return false;
+      }
+    }
+
+    // 2. Normal contribution rows cannot carry reversal transaction metadata (must evaluate to FALSE)
+    for (const normalType of ["deposit", "withdrawal"]) {
+      for (const revTarget of [null, "deposit", "withdrawal"]) {
+        for (const [txId, txType] of [
+          [101, null],
+          [null, "income"],
+          [null, "savings"],
+          [null, "expense"],
+          [101, "income"],
+          [101, "savings"],
+          [101, "expense"],
+        ] as Array<[SqlScalar, SqlScalar]>) {
+          if (evalRow(normalType, revTarget, txId, txType) !== false) {
+            return false;
+          }
+        }
+      }
+    }
+
+    // 3. Reversal rows can represent goal-ledger-only reversals with both reversal fields NULL (TRUE)
+    for (const revTarget of ["deposit", "withdrawal"]) {
+      if (evalRow("reversal", revTarget, null, null) !== true) {
+        return false;
+      }
+      // Goal-ledger reversal cannot have dangling reversal_tx_type when tx_id is NULL (FALSE)
+      for (const txType of ["income", "savings", "expense"]) {
+        if (evalRow("reversal", revTarget, null, txType) !== false) {
+          return false;
+        }
+      }
+    }
+
+    // 4. Linked deposit reversals must use 'income' compensation only
+    if (evalRow("reversal", "deposit", 101, "income") !== true) {
+      return false;
+    }
+    for (const badType of ["savings", "expense", "other"]) {
+      if (evalRow("reversal", "deposit", 101, badType) !== false) {
+        return false;
+      }
+    }
+    // Reject explicit permission of missing reversal_tx_type when reversal_transaction_id IS NOT NULL
+    if (evalRow("reversal", "deposit", 101, null) === true) {
+      return false;
+    }
+
+    // 5. Linked withdrawal reversals must use 'savings' compensation only
+    if (evalRow("reversal", "withdrawal", 102, "savings") !== true) {
+      return false;
+    }
+    for (const badType of ["income", "expense", "other"]) {
+      if (evalRow("reversal", "withdrawal", 102, badType) !== false) {
+        return false;
+      }
+    }
+    if (evalRow("reversal", "withdrawal", 102, null) === true) {
+      return false;
+    }
+
+    // 6. Unexpected reversed_entry_type must not pass linked reversal rules
+    for (const txType of ["income", "savings"]) {
+      if (evalRow("reversal", "other", 103, txType) !== false) {
+        return false;
+      }
+    }
+
+    return true;
+  };
+
+  const isValidReversalTxPredicateExpr = (exprSql: string): boolean => {
+    const ast = parseSqlBooleanExpr(exprSql, false);
+    if (!ast) return false;
+
+    for (const entryType of ["deposit", "withdrawal", "reversal"]) {
+      for (const revType of [null, "deposit", "withdrawal"]) {
+        for (const txType of [null, "income", "savings"]) {
+          const nonNullRes = evalSqlValue(ast, {
+            reversal_transaction_id: 101,
+            entry_type: entryType,
+            reversed_entry_type: revType,
+            reversal_tx_type: txType,
+          });
+          if (nonNullRes !== true) return false;
+
+          const nullRes = evalSqlValue(ast, {
+            reversal_transaction_id: null,
+            entry_type: entryType,
+            reversed_entry_type: revType,
+            reversal_tx_type: txType,
+          });
+          if (nullRes !== false) return false;
+        }
+      }
+    }
+    return true;
+  };
+
   let contributionsImmutabilityTriggerExists = false;
   const reversalTransactionLinks = {
     columnsExist: false,
@@ -584,6 +1248,7 @@ export async function verifyDatabaseSchema(
               c.confdeltype,
               c.condeferrable,
               c.condeferred,
+              c.convalidated,
               pg_get_constraintdef(c.oid) AS definition,
               rn.nspname AS referenced_schema,
               rc.relname AS referenced_table,
@@ -607,11 +1272,16 @@ export async function verifyDatabaseSchema(
          AND c.contype IN ('f', 'u', 'c')
          AND NOT c.condeferrable
          AND NOT c.condeferred
+         AND c.convalidated
        ORDER BY c.conname`
     );
 
     for (const row of revConRes.rows) {
-      if (row.condeferrable === true || row.condeferred === true) {
+      if (
+        row.condeferrable === true ||
+        row.condeferred === true ||
+        row.convalidated !== true
+      ) {
         continue;
       }
       const conname = String(row.conname ?? "");
@@ -658,32 +1328,72 @@ export async function verifyDatabaseSchema(
       if (
         contype === "c" &&
         conname === "chk_goal_contrib_reversal_tx_consistency" &&
-        /reversal_transaction_id/i.test(definition) &&
-        /reversal_tx_type/i.test(definition) &&
-        /deposit/i.test(definition) &&
-        /income/i.test(definition) &&
-        /withdrawal/i.test(definition) &&
-        /savings/i.test(definition)
+        isValidReversalConsistencyCheckDef(definition)
       ) {
         reversalTransactionLinks.hasConsistencyCheckConstraint = true;
       }
     }
 
     const revIdxRes = await client.query(
-      `SELECT indexname, indexdef
-       FROM pg_indexes
-       WHERE schemaname = 'public'
-         AND tablename = 'savings_goal_contributions'
-         AND indexname = 'idx_goal_contributions_reversal_tx'`
+      `SELECT ns.nspname AS schemaname,
+              tbl.relname AS tablename,
+              idx.relname AS indexname,
+              i.indisvalid,
+              i.indisready,
+              pg_get_indexdef(i.indexrelid) AS indexdef,
+              pg_get_expr(i.indpred, i.indrelid) AS predicate,
+              (
+                SELECT array_agg(COALESCE(a.attname::text, '<expr>') ORDER BY k.ord)
+                FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                LEFT JOIN pg_attribute a
+                  ON a.attrelid = i.indrelid
+                 AND a.attnum = k.attnum
+              ) AS indexed_columns
+       FROM pg_index i
+       JOIN pg_class idx ON idx.oid = i.indexrelid
+       JOIN pg_class tbl ON tbl.oid = i.indrelid
+       JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+       JOIN pg_namespace idx_ns ON idx_ns.oid = idx.relnamespace
+       WHERE ns.nspname = 'public'
+         AND idx_ns.nspname = 'public'
+         AND tbl.relname = 'savings_goal_contributions'
+         AND idx.relname = 'idx_goal_contributions_reversal_tx'`
     );
     reversalTransactionLinks.hasReversalTxIndex = revIdxRes.rows.some((r) => {
+      const schemaName = String(r.schemaname ?? "");
+      const tableName = String(r.tablename ?? "");
       const idxName = String(r.indexname ?? "");
-      const idxDef = String(r.indexdef ?? "");
+      const idxDef = typeof r.indexdef === "string" ? r.indexdef.trim() : "";
+      const predicate = typeof r.predicate === "string" ? r.predicate.trim() : "";
+      const indexedCols = normalizePgNameArray(r.indexed_columns);
+
+      if (
+        schemaName !== "public" ||
+        tableName !== "savings_goal_contributions" ||
+        idxName !== "idx_goal_contributions_reversal_tx"
+      ) {
+        return false;
+      }
+      if (r.indisvalid !== true || r.indisready !== true) {
+        return false;
+      }
+      if (!idxDef || !predicate) {
+        return false;
+      }
+      if (indexedCols.length !== 1 || indexedCols[0] !== "reversal_transaction_id") {
+        return false;
+      }
+
+      const defMatch = idxDef.match(
+        /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:"?public"?\.)?"?idx_goal_contributions_reversal_tx"?\s+ON\s+(?:"?public"?\.)?"?savings_goal_contributions"?\s+(?:USING\s+\w+\s+)?\(\s*"?reversal_transaction_id"?(?:\s+ASC|\s+DESC)?(?:\s+NULLS\s+(?:FIRST|LAST))?\s*\)\s+WHERE\s+(.+)$/i
+      );
+      if (!defMatch) {
+        return false;
+      }
+
       return (
-        idxName === "idx_goal_contributions_reversal_tx" &&
-        (!idxDef ||
-          (/reversal_transaction_id/i.test(idxDef) &&
-            /WHERE\s+\(?reversal_transaction_id\s+IS\s+NOT\s+NULL\)?/i.test(idxDef)))
+        isValidReversalTxPredicateExpr(predicate) &&
+        isValidReversalTxPredicateExpr(defMatch[1])
       );
     });
 

@@ -209,7 +209,8 @@ export async function verifyProductionSchemaReadiness(
   }
 
   const verifyFn =
-    options.verifySchema ?? (() => verifyDatabaseSchema(pool));
+    options.verifySchema ??
+    (() => verifyDatabaseSchema(targetPool as DbQueryClient));
   const schemaStatus = await verifyFn();
   if (shouldCheckStage3B && !schemaStatus.readyForStage3B) {
     throw new Error(

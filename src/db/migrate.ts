@@ -544,9 +544,16 @@ export async function verifyDatabaseSchema(
   const OPAQUE_NON_NULL_ID = Symbol("non_null_reversal_transaction_id");
   type SqlScalar = string | number | boolean | null;
   type EvalRuntimeVal = SqlScalar | typeof OPAQUE_NON_NULL_ID;
+  type SqlCastSpec = {
+    schema: string | null;
+    baseType: string;
+    modifiers: string[];
+    arrayDims: number;
+  };
   type SqlExpr =
     | { kind: "lit"; value: SqlScalar }
     | { kind: "col"; name: string }
+    | { kind: "cast"; expr: SqlExpr; cast: SqlCastSpec }
     | { kind: "array"; items: SqlExpr[] }
     | { kind: "not"; expr: SqlExpr }
     | { kind: "and"; left: SqlExpr; right: SqlExpr }
@@ -565,7 +572,7 @@ export async function verifyDatabaseSchema(
         op: "=" | "<>";
         quantifier: "ANY" | "ALL";
         expr: SqlExpr;
-        items: SqlExpr[];
+        arrayExpr: SqlExpr;
       }
     | {
         kind: "case";
@@ -777,42 +784,80 @@ export async function verifyDatabaseSchema(
       matchKeyword("CHECK");
     }
 
-    const skipTypeCast = (): { ok: boolean; isArrayType: boolean } => {
+    const parseTypeCastSpec = (): SqlCastSpec | null => {
       const first = peek();
-      if (first?.type !== "ident") return { ok: false, isArrayType: false };
+      if (first?.type !== "ident") return null;
       consume();
+      let schema: string | null = null;
+      let baseType = first.value.toLowerCase();
       if (matchPunct(".")) {
-        if (peek()?.type !== "ident") return { ok: false, isArrayType: false };
+        const second = peek();
+        if (second?.type !== "ident") return null;
         consume();
+        schema = baseType;
+        baseType = second.value.toLowerCase();
       }
-      // Handle common multi-word PostgreSQL type names (e.g. character varying, double precision)
-      if (isKeyword(first, "CHARACTER") && isKeyword(peek(), "VARYING")) {
+      // Handle multi-word PostgreSQL type names (e.g. character varying, double precision)
+      if (baseType === "character" && isKeyword(peek(), "VARYING")) {
         consume();
-      } else if (isKeyword(first, "DOUBLE") && isKeyword(peek(), "PRECISION")) {
+        baseType = "character varying";
+      } else if (baseType === "double" && isKeyword(peek(), "PRECISION")) {
         consume();
+        baseType = "double precision";
       } else if (
-        (isKeyword(first, "TIMESTAMP") || isKeyword(first, "TIME")) &&
+        (baseType === "timestamp" || baseType === "time") &&
         (isKeyword(peek(), "WITH") || isKeyword(peek(), "WITHOUT"))
       ) {
+        const wTok = peek();
+        if (wTok?.type !== "ident") return null;
         consume();
-        if (isKeyword(peek(), "TIME")) consume();
-        if (isKeyword(peek(), "ZONE")) consume();
+        let extra = wTok.value.toLowerCase();
+        if (isKeyword(peek(), "TIME")) {
+          consume();
+          extra += " time";
+        }
+        if (isKeyword(peek(), "ZONE")) {
+          consume();
+          extra += " zone";
+        }
+        baseType = `${baseType} ${extra}`;
       }
+
+      const modifiers: string[] = [];
       if (matchPunct("(")) {
+        let currentMod = "";
         let depth = 1;
         while (pos < tokens.length && depth > 0) {
           const t = consume();
-          if (t?.type === "punct" && t.value === "(") depth += 1;
-          else if (t?.type === "punct" && t.value === ")") depth -= 1;
+          if (!t) return null;
+          if (t.type === "punct" && t.value === "(") {
+            depth += 1;
+            currentMod += "(";
+          } else if (t.type === "punct" && t.value === ")") {
+            depth -= 1;
+            if (depth > 0) currentMod += ")";
+          } else if (t.type === "punct" && t.value === "," && depth === 1) {
+            modifiers.push(currentMod.trim());
+            currentMod = "";
+          } else if (t.type === "string") {
+            currentMod += `'${t.value}'`;
+          } else if (t.type === "number") {
+            currentMod += String(t.value);
+          } else {
+            currentMod += t.value;
+          }
         }
-        if (depth !== 0) return { ok: false, isArrayType: false };
+        if (depth !== 0) return null;
+        if (!currentMod.trim()) return null;
+        modifiers.push(currentMod.trim());
       }
-      let isArrayType = false;
+
+      let arrayDims = 0;
       while (matchPunct("[")) {
-        if (!matchPunct("]")) return { ok: false, isArrayType: false };
-        isArrayType = true;
+        if (!matchPunct("]")) return null;
+        arrayDims += 1;
       }
-      return { ok: true, isArrayType };
+      return { schema, baseType, modifiers, arrayDims };
     };
 
     const parseExpr = (): SqlExpr | null => parseOr();
@@ -903,15 +948,14 @@ export async function verifyDatabaseSchema(
           const prevTok = tokens[pos - 1];
           const quant: "ANY" | "ALL" = isKeyword(prevTok, "ALL") ? "ALL" : "ANY";
           if (!matchPunct("(")) return null;
-          const arrExpr = parseExpr();
-          if (!arrExpr || !matchPunct(")")) return null;
-          if (arrExpr.kind !== "array") return null;
+          const arrayExpr = parseExpr();
+          if (!arrayExpr || !matchPunct(")")) return null;
           return {
             kind: "quantified",
             op,
             quantifier: quant,
             expr: lhs,
-            items: arrExpr.items,
+            arrayExpr,
           };
         }
         const rhs = parsePostfix();
@@ -926,17 +970,9 @@ export async function verifyDatabaseSchema(
       let atom = parsePrimary();
       if (!atom) return null;
       while (matchOp("::")) {
-        const castInfo = skipTypeCast();
-        if (!castInfo.ok) return null;
-        if (
-          castInfo.isArrayType &&
-          atom.kind === "lit" &&
-          typeof atom.value === "string"
-        ) {
-          const parsedItems = parsePgArrayLiteral(atom.value);
-          if (!parsedItems) return null;
-          atom = { kind: "array", items: parsedItems };
-        }
+        const cast = parseTypeCastSpec();
+        if (!cast) return null;
+        atom = { kind: "cast", expr: atom, cast };
       }
       return atom;
     };
@@ -1025,6 +1061,39 @@ export async function verifyDatabaseSchema(
     return ast;
   };
 
+  const ALLOWED_STRING_CAST_COLUMNS = new Set([
+    "entry_type",
+    "reversed_entry_type",
+    "reversal_tx_type",
+  ]);
+
+  const isAllowedScalarTextCast = (cast: SqlCastSpec): boolean => {
+    if (cast.schema !== null && cast.schema !== "pg_catalog") return false;
+    if (cast.modifiers.length !== 0) return false;
+    if (cast.arrayDims !== 0) return false;
+    return cast.baseType === "text" || cast.baseType === "character varying";
+  };
+
+  const isAllowedTextArrayCast = (cast: SqlCastSpec): boolean => {
+    if (cast.schema !== null && cast.schema !== "pg_catalog") return false;
+    if (cast.modifiers.length !== 0) return false;
+    if (cast.arrayDims !== 1) return false;
+    return cast.baseType === "text";
+  };
+
+  const isValidStringOperand = (node: SqlExpr): boolean => {
+    if (node.kind === "lit") {
+      return typeof node.value === "string";
+    }
+    if (node.kind === "col") {
+      return ALLOWED_STRING_CAST_COLUMNS.has(node.name);
+    }
+    if (node.kind === "cast") {
+      return isAllowedScalarTextCast(node.cast) && isValidStringOperand(node.expr);
+    }
+    return false;
+  };
+
   const sqlAnd = (a: boolean | null, b: boolean | null): boolean | null => {
     if (a === false || b === false) return false;
     if (a === true && b === true) return true;
@@ -1035,6 +1104,44 @@ export async function verifyDatabaseSchema(
     if (a === true || b === true) return true;
     if (a === false && b === false) return false;
     return null;
+  };
+
+  const evalSqlArrayItems = (
+    arrayExpr: SqlExpr,
+    row: Record<string, EvalRuntimeVal>
+  ): EvalRuntimeVal[] | undefined => {
+    if (arrayExpr.kind === "array") {
+      const resolved: EvalRuntimeVal[] = [];
+      for (const item of arrayExpr.items) {
+        const val = evalSqlValue(item, row);
+        if (val === undefined) return undefined;
+        resolved.push(val);
+      }
+      return resolved;
+    }
+    if (arrayExpr.kind === "cast" && isAllowedTextArrayCast(arrayExpr.cast)) {
+      if (arrayExpr.expr.kind === "lit" && typeof arrayExpr.expr.value === "string") {
+        const parsed = parsePgArrayLiteral(arrayExpr.expr.value);
+        if (!parsed) return undefined;
+        const resolved: EvalRuntimeVal[] = [];
+        for (const item of parsed) {
+          if (item.kind !== "lit") return undefined;
+          resolved.push(item.value);
+        }
+        return resolved;
+      }
+      if (arrayExpr.expr.kind === "array") {
+        const resolved: EvalRuntimeVal[] = [];
+        for (const item of arrayExpr.expr.items) {
+          if (!isValidStringOperand(item)) return undefined;
+          const val = evalSqlValue(item, row);
+          if (val === undefined) return undefined;
+          resolved.push(val);
+        }
+        return resolved;
+      }
+    }
+    return undefined;
   };
 
   const evalSqlValue = (
@@ -1048,6 +1155,17 @@ export async function verifyDatabaseSchema(
         return Object.prototype.hasOwnProperty.call(row, expr.name)
           ? row[expr.name]
           : undefined;
+      case "cast": {
+        if (!isAllowedScalarTextCast(expr.cast) || !isValidStringOperand(expr.expr)) {
+          return undefined;
+        }
+        const v = evalSqlValue(expr.expr, row);
+        if (v === undefined || v === OPAQUE_NON_NULL_ID) return undefined;
+        if (v === null) return null;
+        if (typeof v !== "string") return undefined;
+        // Unbounded text / character varying casts on string columns/literals preserve exact string semantics.
+        return v;
+      }
       case "is_null": {
         const v = evalSqlValue(expr.expr, row);
         if (v === undefined) return undefined;
@@ -1128,9 +1246,10 @@ export async function verifyDatabaseSchema(
       case "quantified": {
         const target = evalSqlValue(expr.expr, row);
         if (target === undefined || target === OPAQUE_NON_NULL_ID) return undefined;
+        const resolvedItems = evalSqlArrayItems(expr.arrayExpr, row);
+        if (!resolvedItems) return undefined;
         let acc: boolean | null = expr.quantifier === "ALL" ? true : false;
-        for (const item of expr.items) {
-          const itemVal = evalSqlValue(item, row);
+        for (const itemVal of resolvedItems) {
           if (itemVal === undefined || itemVal === OPAQUE_NON_NULL_ID) {
             return undefined;
           }
@@ -1179,6 +1298,7 @@ export async function verifyDatabaseSchema(
   const inspectReversalCheckAst = (
     node: SqlExpr,
     insideIsNull = false,
+    allowArrayCast = false,
     stringLiterals = new Set<string>()
   ): { valid: boolean; strings: Set<string> } => {
     switch (node.kind) {
@@ -1203,52 +1323,104 @@ export async function verifyDatabaseSchema(
         }
         return { valid: true, strings: stringLiterals };
       }
+      case "cast": {
+        if (isAllowedScalarTextCast(node.cast)) {
+          if (!isValidStringOperand(node.expr)) {
+            return { valid: false, strings: stringLiterals };
+          }
+          return inspectReversalCheckAst(node.expr, false, false, stringLiterals);
+        }
+        if (allowArrayCast && isAllowedTextArrayCast(node.cast)) {
+          if (node.expr.kind === "lit" && typeof node.expr.value === "string") {
+            const parsedItems = parsePgArrayLiteral(node.expr.value);
+            if (!parsedItems) {
+              return { valid: false, strings: stringLiterals };
+            }
+            for (const item of parsedItems) {
+              if (item.kind !== "lit") {
+                return { valid: false, strings: stringLiterals };
+              }
+              const res = inspectReversalCheckAst(item, false, false, stringLiterals);
+              if (!res.valid) return res;
+            }
+            return { valid: true, strings: stringLiterals };
+          }
+          if (node.expr.kind === "array") {
+            for (const item of node.expr.items) {
+              if (!isValidStringOperand(item)) {
+                return { valid: false, strings: stringLiterals };
+              }
+              const res = inspectReversalCheckAst(item, false, false, stringLiterals);
+              if (!res.valid) return res;
+            }
+            return { valid: true, strings: stringLiterals };
+          }
+          return { valid: false, strings: stringLiterals };
+        }
+        return { valid: false, strings: stringLiterals };
+      }
       case "is_null": {
         if (node.expr.kind === "col" && node.expr.name === "reversal_transaction_id") {
           return { valid: true, strings: stringLiterals };
         }
-        return inspectReversalCheckAst(node.expr, false, stringLiterals);
+        return inspectReversalCheckAst(node.expr, false, false, stringLiterals);
       }
       case "is_bool":
       case "not":
-        return inspectReversalCheckAst(node.expr, false, stringLiterals);
+        return inspectReversalCheckAst(node.expr, false, false, stringLiterals);
       case "and":
       case "or":
       case "cmp": {
-        const l = inspectReversalCheckAst(node.left, false, stringLiterals);
+        const l = inspectReversalCheckAst(node.left, false, false, stringLiterals);
         if (!l.valid) return l;
-        return inspectReversalCheckAst(node.right, false, stringLiterals);
+        return inspectReversalCheckAst(node.right, false, false, stringLiterals);
       }
       case "array": {
         for (const item of node.items) {
-          const res = inspectReversalCheckAst(item, false, stringLiterals);
+          if (!isValidStringOperand(item)) {
+            return { valid: false, strings: stringLiterals };
+          }
+          const res = inspectReversalCheckAst(item, false, false, stringLiterals);
           if (!res.valid) return res;
         }
         return { valid: true, strings: stringLiterals };
       }
-      case "in_list":
-      case "quantified": {
-        const target = inspectReversalCheckAst(node.expr, false, stringLiterals);
+      case "in_list": {
+        const target = inspectReversalCheckAst(node.expr, false, false, stringLiterals);
         if (!target.valid) return target;
         for (const item of node.items) {
-          const res = inspectReversalCheckAst(item, false, stringLiterals);
+          const res = inspectReversalCheckAst(item, false, false, stringLiterals);
           if (!res.valid) return res;
         }
         return { valid: true, strings: stringLiterals };
+      }
+      case "quantified": {
+        const target = inspectReversalCheckAst(node.expr, false, false, stringLiterals);
+        if (!target.valid) return target;
+        if (
+          node.arrayExpr.kind !== "array" &&
+          !(
+            node.arrayExpr.kind === "cast" &&
+            isAllowedTextArrayCast(node.arrayExpr.cast)
+          )
+        ) {
+          return { valid: false, strings: stringLiterals };
+        }
+        return inspectReversalCheckAst(node.arrayExpr, false, true, stringLiterals);
       }
       case "case": {
         if (node.target) {
-          const t = inspectReversalCheckAst(node.target, false, stringLiterals);
+          const t = inspectReversalCheckAst(node.target, false, false, stringLiterals);
           if (!t.valid) return t;
         }
         for (const branch of node.branches) {
-          const w = inspectReversalCheckAst(branch.when, false, stringLiterals);
+          const w = inspectReversalCheckAst(branch.when, false, false, stringLiterals);
           if (!w.valid) return w;
-          const th = inspectReversalCheckAst(branch.then, false, stringLiterals);
+          const th = inspectReversalCheckAst(branch.then, false, false, stringLiterals);
           if (!th.valid) return th;
         }
         if (node.elseExpr) {
-          return inspectReversalCheckAst(node.elseExpr, false, stringLiterals);
+          return inspectReversalCheckAst(node.elseExpr, false, false, stringLiterals);
         }
         return { valid: true, strings: stringLiterals };
       }

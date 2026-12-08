@@ -219,7 +219,7 @@ export async function verifyProductionSchemaReadiness(
   }
   if (shouldCheckStage4 && !schemaStatus.readyForStage4) {
     throw new Error(
-      "Database schema is not ready for Stage 4 (migrations 008-010 required). Run migrations before starting the server, or set ENABLE_STAGE4_ROUTES=false for Stage 3B only."
+      "Database schema is not ready for Stage 4 (migrations 008-011 required). Run migrations before starting the server, or set ENABLE_STAGE4_ROUTES=false for Stage 3B only."
     );
   }
 }
@@ -1421,7 +1421,7 @@ async function startServer() {
         await verifyProductionSchemaReadiness();
       } catch (readinessError: any) {
         console.warn(
-          "[Stage 4 Readiness] Schema check failed during non-production startup; Stage 4 routes will return 503 stage4_schema_not_ready until migrations 008-010 are applied:",
+          "[Stage 4 Readiness] Schema check failed during non-production startup; Stage 4 routes will return 503 stage4_schema_not_ready until migrations 008-011 are applied:",
           readinessError?.message || readinessError
         );
       }

@@ -541,7 +541,9 @@ export async function verifyDatabaseSchema(
     return [];
   };
 
+  const OPAQUE_NON_NULL_ID = Symbol("non_null_reversal_transaction_id");
   type SqlScalar = string | number | boolean | null;
+  type EvalRuntimeVal = SqlScalar | typeof OPAQUE_NON_NULL_ID;
   type SqlExpr =
     | { kind: "lit"; value: SqlScalar }
     | { kind: "col"; name: string }
@@ -550,6 +552,12 @@ export async function verifyDatabaseSchema(
     | { kind: "and"; left: SqlExpr; right: SqlExpr }
     | { kind: "or"; left: SqlExpr; right: SqlExpr }
     | { kind: "is_null"; expr: SqlExpr; negated: boolean }
+    | {
+        kind: "is_bool";
+        expr: SqlExpr;
+        test: "TRUE" | "FALSE" | "UNKNOWN";
+        negated: boolean;
+      }
     | { kind: "cmp"; op: "=" | "<>"; left: SqlExpr; right: SqlExpr }
     | { kind: "in_list"; expr: SqlExpr; items: SqlExpr[]; negated: boolean }
     | {
@@ -675,6 +683,63 @@ export async function verifyDatabaseSchema(
     return tokens;
   };
 
+  const parsePgArrayLiteral = (raw: string): SqlExpr[] | null => {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+    const inner = trimmed.slice(1, -1).trim();
+    if (!inner) return [];
+    const items: SqlExpr[] = [];
+    let idx = 0;
+    while (idx < inner.length) {
+      while (idx < inner.length && /\s/.test(inner[idx])) idx += 1;
+      if (idx >= inner.length) return null;
+      if (inner[idx] === '"') {
+        idx += 1;
+        let val = "";
+        let closed = false;
+        while (idx < inner.length) {
+          if (inner[idx] === "\\") {
+            if (idx + 1 >= inner.length) return null;
+            val += inner[idx + 1];
+            idx += 2;
+            continue;
+          }
+          if (inner[idx] === '"') {
+            closed = true;
+            idx += 1;
+            break;
+          }
+          val += inner[idx];
+          idx += 1;
+        }
+        if (!closed) return null;
+        items.push({ kind: "lit", value: val });
+        while (idx < inner.length && /\s/.test(inner[idx])) idx += 1;
+      } else {
+        const start = idx;
+        while (idx < inner.length && inner[idx] !== ",") {
+          if (inner[idx] === "{" || inner[idx] === "}" || inner[idx] === '"') {
+            return null;
+          }
+          idx += 1;
+        }
+        const token = inner.slice(start, idx).trim();
+        if (!token) return null;
+        if (token.toUpperCase() === "NULL") {
+          items.push({ kind: "lit", value: null });
+        } else {
+          items.push({ kind: "lit", value: token });
+        }
+      }
+      if (idx < inner.length) {
+        if (inner[idx] !== ",") return null;
+        idx += 1;
+        if (idx >= inner.length) return null;
+      }
+    }
+    return items;
+  };
+
   const parseSqlBooleanExpr = (rawSql: string, stripLeadingCheck = false): SqlExpr | null => {
     const tokens = tokenizeSqlExpr(rawSql);
     if (!tokens || tokens.length === 0) return null;
@@ -712,12 +777,12 @@ export async function verifyDatabaseSchema(
       matchKeyword("CHECK");
     }
 
-    const skipTypeCast = (): boolean => {
+    const skipTypeCast = (): { ok: boolean; isArrayType: boolean } => {
       const first = peek();
-      if (first?.type !== "ident") return false;
+      if (first?.type !== "ident") return { ok: false, isArrayType: false };
       consume();
       if (matchPunct(".")) {
-        if (peek()?.type !== "ident") return false;
+        if (peek()?.type !== "ident") return { ok: false, isArrayType: false };
         consume();
       }
       // Handle common multi-word PostgreSQL type names (e.g. character varying, double precision)
@@ -740,12 +805,14 @@ export async function verifyDatabaseSchema(
           if (t?.type === "punct" && t.value === "(") depth += 1;
           else if (t?.type === "punct" && t.value === ")") depth -= 1;
         }
-        if (depth !== 0) return false;
+        if (depth !== 0) return { ok: false, isArrayType: false };
       }
+      let isArrayType = false;
       while (matchPunct("[")) {
-        if (!matchPunct("]")) return false;
+        if (!matchPunct("]")) return { ok: false, isArrayType: false };
+        isArrayType = true;
       }
-      return true;
+      return { ok: true, isArrayType };
     };
 
     const parseExpr = (): SqlExpr | null => parseOr();
@@ -791,22 +858,13 @@ export async function verifyDatabaseSchema(
           return { kind: "is_null", expr: lhs, negated };
         }
         if (matchKeyword("TRUE")) {
-          const eq: SqlExpr = {
-            kind: "cmp",
-            op: "=",
-            left: lhs,
-            right: { kind: "lit", value: true },
-          };
-          return negated ? { kind: "not", expr: eq } : eq;
+          return { kind: "is_bool", expr: lhs, test: "TRUE", negated };
         }
         if (matchKeyword("FALSE")) {
-          const eq: SqlExpr = {
-            kind: "cmp",
-            op: "=",
-            left: lhs,
-            right: { kind: "lit", value: false },
-          };
-          return negated ? { kind: "not", expr: eq } : eq;
+          return { kind: "is_bool", expr: lhs, test: "FALSE", negated };
+        }
+        if (matchKeyword("UNKNOWN")) {
+          return { kind: "is_bool", expr: lhs, test: "UNKNOWN", negated };
         }
         return null;
       }
@@ -865,10 +923,20 @@ export async function verifyDatabaseSchema(
     };
 
     const parsePostfix = (): SqlExpr | null => {
-      const atom = parsePrimary();
+      let atom = parsePrimary();
       if (!atom) return null;
       while (matchOp("::")) {
-        if (!skipTypeCast()) return null;
+        const castInfo = skipTypeCast();
+        if (!castInfo.ok) return null;
+        if (
+          castInfo.isArrayType &&
+          atom.kind === "lit" &&
+          typeof atom.value === "string"
+        ) {
+          const parsedItems = parsePgArrayLiteral(atom.value);
+          if (!parsedItems) return null;
+          atom = { kind: "array", items: parsedItems };
+        }
       }
       return atom;
     };
@@ -971,8 +1039,8 @@ export async function verifyDatabaseSchema(
 
   const evalSqlValue = (
     expr: SqlExpr,
-    row: Record<string, SqlScalar>
-  ): SqlScalar | undefined => {
+    row: Record<string, EvalRuntimeVal>
+  ): EvalRuntimeVal | undefined => {
     switch (expr.kind) {
       case "lit":
         return expr.value;
@@ -984,6 +1052,20 @@ export async function verifyDatabaseSchema(
         const v = evalSqlValue(expr.expr, row);
         if (v === undefined) return undefined;
         return expr.negated ? v !== null : v === null;
+      }
+      case "is_bool": {
+        const v = evalSqlValue(expr.expr, row);
+        if (v === undefined) return undefined;
+        if (v !== null && typeof v !== "boolean") return undefined;
+        let matched: boolean;
+        if (expr.test === "TRUE") {
+          matched = v === true;
+        } else if (expr.test === "FALSE") {
+          matched = v === false;
+        } else {
+          matched = v === null;
+        }
+        return expr.negated ? !matched : matched;
       }
       case "not": {
         const v = evalSqlValue(expr.expr, row);
@@ -1020,16 +1102,19 @@ export async function verifyDatabaseSchema(
         const l = evalSqlValue(expr.left, row);
         const r = evalSqlValue(expr.right, row);
         if (l === undefined || r === undefined) return undefined;
+        if (l === OPAQUE_NON_NULL_ID || r === OPAQUE_NON_NULL_ID) return undefined;
         if (l === null || r === null) return null;
         return expr.op === "=" ? l === r : l !== r;
       }
       case "in_list": {
         const target = evalSqlValue(expr.expr, row);
-        if (target === undefined) return undefined;
+        if (target === undefined || target === OPAQUE_NON_NULL_ID) return undefined;
         let acc: boolean | null = expr.negated ? true : false;
         for (const item of expr.items) {
           const itemVal = evalSqlValue(item, row);
-          if (itemVal === undefined) return undefined;
+          if (itemVal === undefined || itemVal === OPAQUE_NON_NULL_ID) {
+            return undefined;
+          }
           const cmp: boolean | null =
             target === null || itemVal === null
               ? null
@@ -1042,11 +1127,13 @@ export async function verifyDatabaseSchema(
       }
       case "quantified": {
         const target = evalSqlValue(expr.expr, row);
-        if (target === undefined) return undefined;
+        if (target === undefined || target === OPAQUE_NON_NULL_ID) return undefined;
         let acc: boolean | null = expr.quantifier === "ALL" ? true : false;
         for (const item of expr.items) {
           const itemVal = evalSqlValue(item, row);
-          if (itemVal === undefined) return undefined;
+          if (itemVal === undefined || itemVal === OPAQUE_NON_NULL_ID) {
+            return undefined;
+          }
           const cmp: boolean | null =
             target === null || itemVal === null
               ? null
@@ -1060,10 +1147,14 @@ export async function verifyDatabaseSchema(
       }
       case "case": {
         const targetVal = expr.target ? evalSqlValue(expr.target, row) : undefined;
-        if (expr.target && targetVal === undefined) return undefined;
+        if (expr.target && (targetVal === undefined || targetVal === OPAQUE_NON_NULL_ID)) {
+          return undefined;
+        }
         for (const branch of expr.branches) {
           const whenVal = evalSqlValue(branch.when, row);
-          if (whenVal === undefined) return undefined;
+          if (whenVal === undefined || whenVal === OPAQUE_NON_NULL_ID) {
+            return undefined;
+          }
           const matched = expr.target
             ? targetVal !== null && whenVal !== null && targetVal === whenVal
             : whenVal === true;
@@ -1078,6 +1169,94 @@ export async function verifyDatabaseSchema(
     }
   };
 
+  const ALLOWED_REVERSAL_CHECK_COLUMNS = new Set([
+    "entry_type",
+    "reversed_entry_type",
+    "reversal_transaction_id",
+    "reversal_tx_type",
+  ]);
+
+  const inspectReversalCheckAst = (
+    node: SqlExpr,
+    insideIsNull = false,
+    stringLiterals = new Set<string>()
+  ): { valid: boolean; strings: Set<string> } => {
+    switch (node.kind) {
+      case "lit": {
+        if (typeof node.value === "number") {
+          return { valid: false, strings: stringLiterals };
+        }
+        if (typeof node.value === "string") {
+          stringLiterals.add(node.value);
+          if (stringLiterals.size > 32) {
+            return { valid: false, strings: stringLiterals };
+          }
+        }
+        return { valid: true, strings: stringLiterals };
+      }
+      case "col": {
+        if (!ALLOWED_REVERSAL_CHECK_COLUMNS.has(node.name)) {
+          return { valid: false, strings: stringLiterals };
+        }
+        if (node.name === "reversal_transaction_id" && !insideIsNull) {
+          return { valid: false, strings: stringLiterals };
+        }
+        return { valid: true, strings: stringLiterals };
+      }
+      case "is_null": {
+        if (node.expr.kind === "col" && node.expr.name === "reversal_transaction_id") {
+          return { valid: true, strings: stringLiterals };
+        }
+        return inspectReversalCheckAst(node.expr, false, stringLiterals);
+      }
+      case "is_bool":
+      case "not":
+        return inspectReversalCheckAst(node.expr, false, stringLiterals);
+      case "and":
+      case "or":
+      case "cmp": {
+        const l = inspectReversalCheckAst(node.left, false, stringLiterals);
+        if (!l.valid) return l;
+        return inspectReversalCheckAst(node.right, false, stringLiterals);
+      }
+      case "array": {
+        for (const item of node.items) {
+          const res = inspectReversalCheckAst(item, false, stringLiterals);
+          if (!res.valid) return res;
+        }
+        return { valid: true, strings: stringLiterals };
+      }
+      case "in_list":
+      case "quantified": {
+        const target = inspectReversalCheckAst(node.expr, false, stringLiterals);
+        if (!target.valid) return target;
+        for (const item of node.items) {
+          const res = inspectReversalCheckAst(item, false, stringLiterals);
+          if (!res.valid) return res;
+        }
+        return { valid: true, strings: stringLiterals };
+      }
+      case "case": {
+        if (node.target) {
+          const t = inspectReversalCheckAst(node.target, false, stringLiterals);
+          if (!t.valid) return t;
+        }
+        for (const branch of node.branches) {
+          const w = inspectReversalCheckAst(branch.when, false, stringLiterals);
+          if (!w.valid) return w;
+          const th = inspectReversalCheckAst(branch.then, false, stringLiterals);
+          if (!th.valid) return th;
+        }
+        if (node.elseExpr) {
+          return inspectReversalCheckAst(node.elseExpr, false, stringLiterals);
+        }
+        return { valid: true, strings: stringLiterals };
+      }
+      default:
+        return { valid: false, strings: stringLiterals };
+    }
+  };
+
   const isValidReversalConsistencyCheckDef = (definition: string): boolean => {
     if (!definition || !/^\s*CHECK\s*\(/i.test(definition)) {
       return false;
@@ -1085,11 +1264,14 @@ export async function verifyDatabaseSchema(
     const ast = parseSqlBooleanExpr(definition, true);
     if (!ast) return false;
 
+    const astCheck = inspectReversalCheckAst(ast);
+    if (!astCheck.valid) return false;
+
     const evalRow = (
-      entry_type: SqlScalar,
-      reversed_entry_type: SqlScalar,
-      reversal_transaction_id: SqlScalar,
-      reversal_tx_type: SqlScalar
+      entry_type: EvalRuntimeVal,
+      reversed_entry_type: EvalRuntimeVal,
+      reversal_transaction_id: EvalRuntimeVal,
+      reversal_tx_type: EvalRuntimeVal
     ): boolean | null | undefined => {
       const v = evalSqlValue(ast, {
         entry_type,
@@ -1101,108 +1283,81 @@ export async function verifyDatabaseSchema(
       return v;
     };
 
-    // 1. Valid normal contribution rows (must evaluate strictly to TRUE)
-    for (const normalType of ["deposit", "withdrawal"]) {
-      if (evalRow(normalType, null, null, null) !== true) {
-        return false;
-      }
-    }
+    const extraStrings = Array.from(astCheck.strings);
+    const dedup = (vals: SqlScalar[]): SqlScalar[] => Array.from(new Set(vals));
 
-    // 2. Normal contribution rows cannot carry reversal transaction metadata (must evaluate to FALSE)
-    for (const normalType of ["deposit", "withdrawal"]) {
-      for (const revTarget of [null, "deposit", "withdrawal"]) {
-        for (const [txId, txType] of [
-          [101, null],
-          [null, "income"],
-          [null, "savings"],
-          [null, "expense"],
-          [101, "income"],
-          [101, "savings"],
-          [101, "expense"],
-        ] as Array<[SqlScalar, SqlScalar]>) {
-          if (evalRow(normalType, revTarget, txId, txType) !== false) {
-            return false;
+    const entryTypeDomain = dedup([
+      null,
+      "deposit",
+      "withdrawal",
+      "reversal",
+      "__unexpected_entry_type__",
+      ...extraStrings,
+    ]);
+    const reversedEntryTypeDomain = dedup([
+      null,
+      "deposit",
+      "withdrawal",
+      "__unexpected_reversed_entry_type__",
+      ...extraStrings,
+    ]);
+    const reversalTxTypeDomain = dedup([
+      null,
+      "income",
+      "savings",
+      "expense",
+      "__unexpected_reversal_tx_type__",
+      ...extraStrings,
+    ]);
+
+    for (const entryType of entryTypeDomain) {
+      for (const reversedEntryType of reversedEntryTypeDomain) {
+        for (const hasRevTxId of [false, true]) {
+          const revTxIdVal: EvalRuntimeVal = hasRevTxId
+            ? OPAQUE_NON_NULL_ID
+            : null;
+          for (const reversalTxType of reversalTxTypeDomain) {
+            const expected =
+              entryType === "deposit" || entryType === "withdrawal"
+                ? !hasRevTxId && reversalTxType === null
+                : entryType === "reversal"
+                ? hasRevTxId
+                  ? (reversedEntryType === "deposit" &&
+                      reversalTxType === "income") ||
+                    (reversedEntryType === "withdrawal" &&
+                      reversalTxType === "savings")
+                  : (reversedEntryType === "deposit" ||
+                      reversedEntryType === "withdrawal") &&
+                    reversalTxType === null
+                : false;
+
+            const actual = evalRow(
+              entryType,
+              reversedEntryType,
+              revTxIdVal,
+              reversalTxType
+            );
+            // Strict SQL 3-valued check: allowed tuples must be TRUE, disallowed tuples must be FALSE (never NULL).
+            if (actual !== expected) {
+              return false;
+            }
           }
         }
-      }
-    }
-
-    // 3. Reversal rows can represent goal-ledger-only reversals with both reversal fields NULL (TRUE)
-    for (const revTarget of ["deposit", "withdrawal"]) {
-      if (evalRow("reversal", revTarget, null, null) !== true) {
-        return false;
-      }
-      // Goal-ledger reversal cannot have dangling reversal_tx_type when tx_id is NULL (FALSE)
-      for (const txType of ["income", "savings", "expense"]) {
-        if (evalRow("reversal", revTarget, null, txType) !== false) {
-          return false;
-        }
-      }
-    }
-
-    // 4. Linked deposit reversals must use 'income' compensation only
-    if (evalRow("reversal", "deposit", 101, "income") !== true) {
-      return false;
-    }
-    for (const badType of ["savings", "expense", "other"]) {
-      if (evalRow("reversal", "deposit", 101, badType) !== false) {
-        return false;
-      }
-    }
-    // Reject explicit permission of missing reversal_tx_type when reversal_transaction_id IS NOT NULL
-    if (evalRow("reversal", "deposit", 101, null) === true) {
-      return false;
-    }
-
-    // 5. Linked withdrawal reversals must use 'savings' compensation only
-    if (evalRow("reversal", "withdrawal", 102, "savings") !== true) {
-      return false;
-    }
-    for (const badType of ["income", "expense", "other"]) {
-      if (evalRow("reversal", "withdrawal", 102, badType) !== false) {
-        return false;
-      }
-    }
-    if (evalRow("reversal", "withdrawal", 102, null) === true) {
-      return false;
-    }
-
-    // 6. Unexpected reversed_entry_type must not pass linked reversal rules
-    for (const txType of ["income", "savings"]) {
-      if (evalRow("reversal", "other", 103, txType) !== false) {
-        return false;
       }
     }
 
     return true;
   };
 
-  const isValidReversalTxPredicateExpr = (exprSql: string): boolean => {
+  const isExactReversalTxNotNullPredicate = (exprSql: string): boolean => {
     const ast = parseSqlBooleanExpr(exprSql, false);
-    if (!ast) return false;
-
-    for (const entryType of ["deposit", "withdrawal", "reversal"]) {
-      for (const revType of [null, "deposit", "withdrawal"]) {
-        for (const txType of [null, "income", "savings"]) {
-          const nonNullRes = evalSqlValue(ast, {
-            reversal_transaction_id: 101,
-            entry_type: entryType,
-            reversed_entry_type: revType,
-            reversal_tx_type: txType,
-          });
-          if (nonNullRes !== true) return false;
-
-          const nullRes = evalSqlValue(ast, {
-            reversal_transaction_id: null,
-            entry_type: entryType,
-            reversed_entry_type: revType,
-            reversal_tx_type: txType,
-          });
-          if (nullRes !== false) return false;
-        }
-      }
-    }
-    return true;
+    return (
+      ast !== null &&
+      ast.kind === "is_null" &&
+      ast.negated === true &&
+      ast.expr.kind === "col" &&
+      ast.expr.name === "reversal_transaction_id"
+    );
   };
 
   let contributionsImmutabilityTriggerExists = false;
@@ -1340,8 +1495,19 @@ export async function verifyDatabaseSchema(
               idx.relname AS indexname,
               i.indisvalid,
               i.indisready,
+              i.indislive,
+              i.indnkeyatts,
+              i.indnatts,
               pg_get_indexdef(i.indexrelid) AS indexdef,
               pg_get_expr(i.indpred, i.indrelid) AS predicate,
+              (
+                SELECT array_agg(COALESCE(a.attname::text, '<expr>') ORDER BY k.ord)
+                FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                LEFT JOIN pg_attribute a
+                  ON a.attrelid = i.indrelid
+                 AND a.attnum = k.attnum
+                WHERE k.ord <= i.indnkeyatts
+              ) AS key_columns,
               (
                 SELECT array_agg(COALESCE(a.attname::text, '<expr>') ORDER BY k.ord)
                 FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
@@ -1365,7 +1531,8 @@ export async function verifyDatabaseSchema(
       const idxName = String(r.indexname ?? "");
       const idxDef = typeof r.indexdef === "string" ? r.indexdef.trim() : "";
       const predicate = typeof r.predicate === "string" ? r.predicate.trim() : "";
-      const indexedCols = normalizePgNameArray(r.indexed_columns);
+      const keyCols = normalizePgNameArray(r.key_columns);
+      const numKeyAtts = Number(r.indnkeyatts);
 
       if (
         schemaName !== "public" ||
@@ -1374,13 +1541,16 @@ export async function verifyDatabaseSchema(
       ) {
         return false;
       }
-      if (r.indisvalid !== true || r.indisready !== true) {
+      if (r.indisvalid !== true || r.indisready !== true || r.indislive !== true) {
+        return false;
+      }
+      if (numKeyAtts !== 1) {
         return false;
       }
       if (!idxDef || !predicate) {
         return false;
       }
-      if (indexedCols.length !== 1 || indexedCols[0] !== "reversal_transaction_id") {
+      if (keyCols.length !== 1 || keyCols[0] !== "reversal_transaction_id") {
         return false;
       }
 
@@ -1392,8 +1562,8 @@ export async function verifyDatabaseSchema(
       }
 
       return (
-        isValidReversalTxPredicateExpr(predicate) &&
-        isValidReversalTxPredicateExpr(defMatch[1])
+        isExactReversalTxNotNullPredicate(predicate) &&
+        isExactReversalTxNotNullPredicate(defMatch[1])
       );
     });
 

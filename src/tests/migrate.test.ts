@@ -58,6 +58,9 @@ function createFakeMigrationClient(options: {
     reversalTxIndexTable?: string;
     reversalTxIndexValid?: boolean;
     reversalTxIndexReady?: boolean;
+    reversalTxIndexLive?: boolean;
+    reversalTxIndexNumKeyAtts?: number;
+    reversalTxIndexKeyColumns?: string[];
     reversalTxIndexColumns?: string[];
     reversalTxIndexPredicate?: string | null;
     reversalTxIndexDef?: string;
@@ -372,7 +375,7 @@ function createFakeMigrationClient(options: {
             convalidated: existing.reversalCheckValidated ?? true,
             definition:
               existing.reversalCheckDefinition ??
-              "CHECK (((((entry_type)::text <> 'reversal'::text) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND (((reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))))",
+              "CHECK ((((((entry_type)::text = ANY (ARRAY[('deposit'::character varying)::text, ('withdrawal'::character varying)::text])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND ((((reversed_entry_type)::text = ANY (ARRAY[('deposit'::character varying)::text, ('withdrawal'::character varying)::text])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND (reversal_tx_type IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))) IS TRUE))",
             referenced_schema: null,
             referenced_table: null,
             local_columns: [],
@@ -399,12 +402,20 @@ function createFakeMigrationClient(options: {
         if (!includeIndex) {
           return { rows: [], rowCount: 0 };
         }
+        const keyCols = existing.reversalTxIndexKeyColumns ??
+          existing.reversalTxIndexColumns ?? ["reversal_transaction_id"];
+        const allCols = existing.reversalTxIndexColumns ?? keyCols;
+        const numKeyAtts =
+          existing.reversalTxIndexNumKeyAtts ?? keyCols.length;
         const row = {
           schemaname: existing.reversalTxIndexSchema ?? "public",
           tablename: existing.reversalTxIndexTable ?? "savings_goal_contributions",
           indexname: "idx_goal_contributions_reversal_tx",
           indisvalid: existing.reversalTxIndexValid ?? true,
           indisready: existing.reversalTxIndexReady ?? true,
+          indislive: existing.reversalTxIndexLive ?? true,
+          indnkeyatts: numKeyAtts,
+          indnatts: allCols.length,
           indexdef:
             existing.reversalTxIndexDef ??
             "CREATE INDEX idx_goal_contributions_reversal_tx ON public.savings_goal_contributions USING btree (reversal_transaction_id) WHERE (reversal_transaction_id IS NOT NULL)",
@@ -412,9 +423,8 @@ function createFakeMigrationClient(options: {
             existing.reversalTxIndexPredicate !== undefined
               ? existing.reversalTxIndexPredicate
               : "(reversal_transaction_id IS NOT NULL)",
-          indexed_columns: existing.reversalTxIndexColumns ?? [
-            "reversal_transaction_id",
-          ],
+          key_columns: keyCols,
+          indexed_columns: allCols,
         };
         return { rows: [row], rowCount: 1 };
       }
@@ -476,7 +486,7 @@ describe("migration runner infrastructure", () => {
 
   const migrationsDir = path.join(process.cwd(), "src", "db", "migrations");
 
-  it("lists migrations in numeric order including 008, 009, and 010", () => {
+  it("lists migrations in numeric order including 008 through 011", () => {
     const files = listMigrationFiles(migrationsDir);
     assert.deepEqual(files, [
       "001_initial_schema.sql",
@@ -489,10 +499,11 @@ describe("migration runner infrastructure", () => {
       "008_create_savings_goals_tables.sql",
       "009_create_recurring_and_upcoming_expenses.sql",
       "010_add_reversal_transaction_link.sql",
+      "011_harden_reversal_tx_consistency_check.sql",
     ]);
   });
 
-  it("baselines 001, 003-005 on verified existing schema, excludes 002, and runs 006 through 010 in order", async () => {
+  it("baselines 001, 003-005 on verified existing schema, excludes 002, and runs 006 through 011 in order", async () => {
     const fake = createFakeMigrationClient({
       existingSchema: {
         hasUsers: true,
@@ -523,13 +534,14 @@ describe("migration runner infrastructure", () => {
       "008_create_savings_goals_tables.sql",
       "009_create_recurring_and_upcoming_expenses.sql",
       "010_add_reversal_transaction_link.sql",
+      "011_harden_reversal_tx_consistency_check.sql",
     ]);
 
     const state = fake.getState();
     assert.equal(state.lockCount, 1);
     assert.equal(state.unlockCount, 1);
-    assert.equal(state.beginCount, 5);
-    assert.equal(state.commitCount, 5);
+    assert.equal(state.beginCount, 6);
+    assert.equal(state.commitCount, 6);
     assert.equal(state.rollbackCount, 0);
     assert.equal(
       state.executedSql.some((s) => s.includes("TYPE BIGINT")),
@@ -563,13 +575,26 @@ describe("migration runner infrastructure", () => {
         )
       )
     );
+    assert.equal(
+      state.appliedRows.get("011_harden_reversal_tx_consistency_check.sql"),
+      computeChecksum(
+        fs.readFileSync(
+          path.join(migrationsDir, "011_harden_reversal_tx_consistency_check.sql"),
+          "utf8"
+        )
+      )
+    );
   });
 
-  it("applies 008, 009, then 010 when 001-007 are already applied and remains idempotent", async () => {
+  it("applies 008-011 on fresh pre-008 DB and applies 011 cleanly on existing DB with 001-010 already applied", async () => {
     const allFiles = listMigrationFiles(migrationsDir);
-    const priorApplied = allFiles
+    const priorApplied007 = allFiles
       .filter(
-        (f) => !f.startsWith("008_") && !f.startsWith("009_") && !f.startsWith("010_")
+        (f) =>
+          !f.startsWith("008_") &&
+          !f.startsWith("009_") &&
+          !f.startsWith("010_") &&
+          !f.startsWith("011_")
       )
       .map((file) => ({
         version: file,
@@ -589,7 +614,7 @@ describe("migration runner infrastructure", () => {
         hasUserLimits: true,
         hasMonthlyBudgets: true,
       },
-      initialAppliedMigrations: priorApplied,
+      initialAppliedMigrations: priorApplied007,
     });
 
     const first = await runMigrations({
@@ -603,6 +628,7 @@ describe("migration runner infrastructure", () => {
       "008_create_savings_goals_tables.sql",
       "009_create_recurring_and_upcoming_expenses.sql",
       "010_add_reversal_transaction_link.sql",
+      "011_harden_reversal_tx_consistency_check.sql",
     ]);
 
     const second = await runMigrations({
@@ -612,6 +638,46 @@ describe("migration runner infrastructure", () => {
     });
     assert.deepEqual(second.applied, []);
     assert.deepEqual(second.baselined, []);
+
+    // Existing DB where 001-010 were previously applied must cleanly apply only 011
+    const priorApplied010 = allFiles
+      .filter((f) => !f.startsWith("011_"))
+      .map((file) => ({
+        version: file,
+        checksum:
+          file === "002_fix_timestamp.sql"
+            ? "skipped:non-bigint-date-schema"
+            : computeChecksum(fs.readFileSync(path.join(migrationsDir, file), "utf8")),
+      }));
+
+    const fakeUpgrade011 = createFakeMigrationClient({
+      existingSchema: {
+        hasUsers: true,
+        usersActiveExists: true,
+        hasTransactions: true,
+        transactionsDateType: "timestamp with time zone",
+        hasNotifications: true,
+        hasUserLimits: true,
+        hasMonthlyBudgets: true,
+        hasSavingsGoals: true,
+        hasSavingsGoalContributions: true,
+        hasRecurringExpenseRules: true,
+        hasUpcomingExpenses: true,
+        hasReversalTransactionColumns: true,
+      },
+      initialAppliedMigrations: priorApplied010,
+    });
+
+    const upgradeRes = await runMigrations({
+      client: fakeUpgrade011.client,
+      migrationsDir,
+      logger: silentLogger,
+    });
+    assert.deepEqual(upgradeRes.baselined, []);
+    assert.deepEqual(upgradeRes.skipped, ["002_fix_timestamp.sql"]);
+    assert.deepEqual(upgradeRes.applied, [
+      "011_harden_reversal_tx_consistency_check.sql",
+    ]);
   });
 
   it("is idempotent on subsequent runs and rejects checksum drift including real 008 and 009 SQL", async () => {
@@ -762,6 +828,10 @@ describe("stage 4 migration SQL contracts & schema inspection", () => {
   );
   const sql010 = fs.readFileSync(
     path.join(migrationsDir, "010_add_reversal_transaction_link.sql"),
+    "utf8"
+  );
+  const sql011 = fs.readFileSync(
+    path.join(migrationsDir, "011_harden_reversal_tx_consistency_check.sql"),
     "utf8"
   );
 
@@ -1149,20 +1219,7 @@ describe("stage 4 migration SQL contracts & schema inspection", () => {
     assert.equal(missingIndexStatus.reversalTransactionLinksReady, false);
     assert.equal(missingIndexStatus.readyForStage4, false);
 
-    // Semantically incorrect CHECK constraints containing all keywords must be rejected
-    const keywordTrapDefinitions = [
-      // 1. Swapped deposit/withdrawal compensation types
-      "CHECK (((((entry_type)::text <> 'reversal'::text) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND (((reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'savings'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'income'::text))))))))",
-      // 2. Normal rows allowed to contain reversal metadata (missing entry_type <> 'reversal' guard)
-      "CHECK (((reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))",
-      // 3. Goal-ledger-only reversals forbidden (reversal_transaction_id IS NULL disallowed on reversals)
-      "CHECK (((((entry_type)::text <> 'reversal'::text) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND (reversal_transaction_id IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))",
-      // 4. Permissive OR tautology containing every keyword
-      "CHECK (((reversal_transaction_id IS NULL) OR (reversal_tx_type IS NULL) OR (reversed_entry_type = 'deposit' AND reversal_tx_type = 'income') OR (reversed_entry_type = 'withdrawal' AND reversal_tx_type = 'savings') OR true))",
-      // 5. Dangling reversal_tx_type allowed when reversal_transaction_id IS NULL
-      "CHECK (((((entry_type)::text <> 'reversal'::text) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND ((reversal_transaction_id IS NULL) OR ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text)))))))",
-    ];
-
+    // PostgreSQL constant-folded array literal form ('{deposit,withdrawal}'::text[]) of Migration 011 must also pass
     const stage4BaseSchema = {
       hasUsers: true,
       usersActiveExists: true,
@@ -1181,7 +1238,53 @@ describe("stage 4 migration SQL contracts & schema inspection", () => {
       hasReversalTransactionColumns: true,
     };
 
-    for (const badDef of keywordTrapDefinitions) {
+    const pgFoldedArrayClient = createFakeMigrationClient({
+      existingSchema: {
+        ...stage4BaseSchema,
+        reversalCheckDefinition:
+          "CHECK ((((((entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND ((((reversed_entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND (reversal_tx_type IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))) IS TRUE))",
+      },
+    });
+    const pgFoldedStatus = await verifyDatabaseSchema(pgFoldedArrayClient.client);
+    assert.equal(pgFoldedStatus.reversalTransactionLinks.hasConsistencyCheckConstraint, true);
+    assert.equal(pgFoldedStatus.readyForStage4, true);
+
+    // Semantically incorrect CHECK constraints, NULL-bypass exploits (incl. Migration 010's old constraint),
+    // hard-coded IDs, non-nullness abuse, and keyword-traps MUST be rejected
+    const invalidCheckDefinitions = [
+      // 1. Legacy Migration 010 constraint (permits NULL on invalid linked reversals & allows entry_type <> 'reversal' like 'other')
+      "CHECK (((((entry_type)::text <> 'reversal'::text) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND (((reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))))",
+      // 2. Uses = TRUE instead of IS TRUE (still permits NULL when entry_type IS NULL or reversed_entry_type IS NULL)
+      "CHECK ((((((entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND ((((reversed_entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND (reversal_tx_type IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))) = TRUE))",
+      // 3. Uses IS NOT FALSE (accepts NULL!)
+      "CHECK ((((((entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND ((((reversed_entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND (reversal_tx_type IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))) IS NOT FALSE))",
+      // 4. Linked deposit/withdrawal reversal missing reversal_tx_type IS NOT NULL (and missing outer IS TRUE)
+      "CHECK (((((entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND ((((reversed_entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))))",
+      // 5. Permits NULL reversed_entry_type on goal-only reversal
+      "CHECK ((((((entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND (((reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND (reversal_tx_type IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))) IS TRUE))",
+      // 6. Permits NULL reversal_tx_type on linked reversal explicitly via OR reversal_tx_type IS NULL
+      "CHECK ((((((entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND ((((reversed_entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND ((reversal_tx_type IS NULL) OR ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text)))))))) IS TRUE))",
+      // 7. Uses entry_type <> 'reversal' (allows unexpected entry_type like 'bonus')
+      "CHECK ((((((entry_type)::text <> 'reversal'::text) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND ((((reversed_entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND (reversal_tx_type IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))) IS TRUE))",
+      // 8. Swapped deposit/withdrawal compensation types
+      "CHECK ((((((entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND ((((reversed_entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND (reversal_tx_type IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'savings'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'income'::text))))))) IS TRUE))",
+      // 9. Normal rows allowed to contain reversal metadata (missing entry_type guard)
+      "CHECK ((((((reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))) IS TRUE))",
+      // 10. Goal-ledger-only reversals forbidden
+      "CHECK ((((((entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND (reversal_transaction_id IS NOT NULL) AND (reversal_tx_type IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text)))))) IS TRUE))",
+      // 11. Permissive OR tautology containing every keyword
+      "CHECK (((reversal_transaction_id IS NULL) OR (reversal_tx_type IS NULL) OR (reversed_entry_type = 'deposit' AND reversal_tx_type = 'income') OR (reversed_entry_type = 'withdrawal' AND reversal_tx_type = 'savings') OR true))",
+      // 12. Dangling reversal_tx_type allowed when reversal_transaction_id IS NULL
+      "CHECK ((((((entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND ((reversal_transaction_id IS NULL) OR ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))) IS TRUE))",
+      // 13. Non-nullness abuse / hard-coded numeric transaction ID on reversal_transaction_id
+      "CHECK ((((((entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND ((((reversed_entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id = 101) AND (reversal_tx_type IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))) IS TRUE))",
+      // 14. Unknown column identifier
+      "CHECK ((((((entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL) AND (unexpected_col IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND ((((reversed_entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND (reversal_tx_type IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))) IS TRUE))",
+      // 15. Extra restriction forbidding withdrawals
+      "CHECK ((((((entry_type)::text = 'deposit'::text) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR (((entry_type)::text = 'reversal'::text) AND ((((reversed_entry_type)::text = ANY ('{deposit,withdrawal}'::text[])) AND (reversal_transaction_id IS NULL) AND (reversal_tx_type IS NULL)) OR ((reversal_transaction_id IS NOT NULL) AND (reversal_tx_type IS NOT NULL) AND ((((reversed_entry_type)::text = 'deposit'::text) AND ((reversal_tx_type)::text = 'income'::text)) OR (((reversed_entry_type)::text = 'withdrawal'::text) AND ((reversal_tx_type)::text = 'savings'::text))))))) IS TRUE))",
+    ];
+
+    for (const badDef of invalidCheckDefinitions) {
       const trapClient = createFakeMigrationClient({
         existingSchema: {
           ...stage4BaseSchema,
@@ -1194,7 +1297,7 @@ describe("stage 4 migration SQL contracts & schema inspection", () => {
       assert.equal(trapStatus.readyForStage4, false);
     }
 
-    // Unvalidated (NOT VALID) and deferrable 010 constraints must fail readiness
+    // Unvalidated (NOT VALID) and deferrable 010/011 constraints must fail readiness
     for (const badConstraintConfig of [
       { reversalCheckValidated: false },
       { reversalCheckDeferrable: true },
@@ -1213,16 +1316,28 @@ describe("stage 4 migration SQL contracts & schema inspection", () => {
       assert.equal(invalidConStatus.readyForStage4, false);
     }
 
-    // Missing/empty/invalid/unready/wrong-table/malformed partial index must fail readiness
+    // Missing/empty/invalid/unready/not-live/wrong-table/INCLUDE-trap/malformed partial index must fail readiness
     for (const badIndexConfig of [
       { reversalTxIndexDef: "" },
       { reversalTxIndexDef: "   " },
       { reversalTxIndexValid: false },
       { reversalTxIndexReady: false },
+      { reversalTxIndexLive: false },
       { reversalTxIndexSchema: "custom_schema" },
       { reversalTxIndexTable: "other_table" },
       { reversalTxIndexColumns: ["user_id"] },
-      { reversalTxIndexColumns: ["reversal_transaction_id", "user_id"] },
+      { reversalTxIndexColumns: ["linked_transaction_id"] },
+      { reversalTxIndexColumns: ["reversal_transaction_id", "user_id"], reversalTxIndexNumKeyAtts: 2 },
+      { reversalTxIndexNumKeyAtts: 0 },
+      { reversalTxIndexNumKeyAtts: 2 },
+      // INCLUDE column trap: (user_id) INCLUDE (reversal_transaction_id) -> indnkeyatts=1, key_columns=['user_id']
+      {
+        reversalTxIndexNumKeyAtts: 1,
+        reversalTxIndexKeyColumns: ["user_id"],
+        reversalTxIndexColumns: ["user_id", "reversal_transaction_id"],
+        reversalTxIndexDef:
+          "CREATE INDEX idx_goal_contributions_reversal_tx ON public.savings_goal_contributions USING btree (user_id) INCLUDE (reversal_transaction_id) WHERE (reversal_transaction_id IS NOT NULL)",
+      },
       {
         reversalTxIndexPredicate: null,
         reversalTxIndexDef:
@@ -1234,10 +1349,32 @@ describe("stage 4 migration SQL contracts & schema inspection", () => {
           "CREATE INDEX idx_goal_contributions_reversal_tx ON public.savings_goal_contributions USING btree (reversal_transaction_id) WHERE (reversal_transaction_id IS NULL)",
       },
       {
+        reversalTxIndexPredicate: "(NOT (reversal_transaction_id IS NULL))",
+        reversalTxIndexDef:
+          "CREATE INDEX idx_goal_contributions_reversal_tx ON public.savings_goal_contributions USING btree (reversal_transaction_id) WHERE (NOT (reversal_transaction_id IS NULL))",
+      },
+      {
+        reversalTxIndexPredicate: "(linked_transaction_id IS NOT NULL)",
+        reversalTxIndexDef:
+          "CREATE INDEX idx_goal_contributions_reversal_tx ON public.savings_goal_contributions USING btree (reversal_transaction_id) WHERE (linked_transaction_id IS NOT NULL)",
+      },
+      {
+        reversalTxIndexPredicate:
+          "((reversal_transaction_id IS NOT NULL) AND (reversal_transaction_id <> 999))",
+        reversalTxIndexDef:
+          "CREATE INDEX idx_goal_contributions_reversal_tx ON public.savings_goal_contributions USING btree (reversal_transaction_id) WHERE ((reversal_transaction_id IS NOT NULL) AND (reversal_transaction_id <> 999))",
+      },
+      {
         reversalTxIndexPredicate:
           "((reversal_transaction_id IS NOT NULL) AND ((entry_type)::text = 'reversal'::text))",
         reversalTxIndexDef:
           "CREATE INDEX idx_goal_contributions_reversal_tx ON public.savings_goal_contributions USING btree (reversal_transaction_id) WHERE ((reversal_transaction_id IS NOT NULL) AND ((entry_type)::text = 'reversal'::text))",
+      },
+      {
+        reversalTxIndexPredicate:
+          "((reversal_transaction_id IS NOT NULL) OR (reversal_tx_type IS NOT NULL))",
+        reversalTxIndexDef:
+          "CREATE INDEX idx_goal_contributions_reversal_tx ON public.savings_goal_contributions USING btree (reversal_transaction_id) WHERE ((reversal_transaction_id IS NOT NULL) OR (reversal_tx_type IS NOT NULL))",
       },
       {
         reversalTxIndexDef:
@@ -1396,6 +1533,39 @@ describe("stage 4 migration SQL contracts & schema inspection", () => {
       /reversed_entry_type = 'withdrawal' AND reversal_tx_type = 'savings'/
     );
     assert.match(sql010, /CREATE INDEX idx_goal_contributions_reversal_tx/);
+  });
+
+  it("011 replaces chk_goal_contrib_reversal_tx_consistency with strict Boolean IS TRUE semantics and preflight check", () => {
+    assert.equal(/ON\s+DELETE\s+CASCADE/i.test(sql011), false);
+    assert.equal(/^\s*(BEGIN|COMMIT)\s*;/im.test(sql011), false);
+    assert.match(sql011, /to_regclass\('public\.savings_goals'\)\s+IS\s+NULL/);
+    assert.match(
+      sql011,
+      /to_regclass\('public\.savings_goal_contributions'\)\s+IS\s+NULL/
+    );
+    assert.match(sql011, /column_name = 'reversal_transaction_id'/);
+    assert.match(sql011, /column_name = 'reversal_tx_type'/);
+    assert.match(sql011, /WHERE NOT \(/);
+    assert.match(
+      sql011,
+      /DROP CONSTRAINT IF EXISTS chk_goal_contrib_reversal_tx_consistency/
+    );
+    assert.match(
+      sql011,
+      /ADD CONSTRAINT chk_goal_contrib_reversal_tx_consistency CHECK/
+    );
+    assert.match(sql011, /entry_type IN \('deposit', 'withdrawal'\)/);
+    assert.match(sql011, /reversed_entry_type IN \('deposit', 'withdrawal'\)/);
+    assert.match(sql011, /reversal_tx_type IS NOT NULL/);
+    assert.match(
+      sql011,
+      /\(reversed_entry_type = 'deposit' AND reversal_tx_type = 'income'\)/
+    );
+    assert.match(
+      sql011,
+      /\(reversed_entry_type = 'withdrawal' AND reversal_tx_type = 'savings'\)/
+    );
+    assert.match(sql011, /\)\s*IS TRUE\s*\);/);
   });
 
   it("verifyProductionSchemaReadiness enforces Stage 4 readiness across all NODE_ENV values when real DB is configured", async () => {

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, RefreshCw, X } from "lucide-react";
 import {
   CreateSavingsGoalContributionRequest,
@@ -7,8 +7,19 @@ import {
 import { ApiError, SavingsGoalWithProgress } from "../../services/api.js";
 import { computeRoundedNgnEquivalent } from "../../utils/fxConversion.js";
 import {
+  FX_SOURCE_API_VERIFIED,
+  FX_SOURCE_USER_CONFIRMED,
+  FxRateConfirmationState,
+  applyFxConfirmationToggle,
+  applyFxRateEdit,
+  applyFxRateRetryResult,
+  applyFxSourceEdit,
+  applyRecordTransactionToggle,
+  doesConfirmedFxSnapshotMatch,
   formatGoalMoney,
   getLocalTodayIsoDate,
+  initFxRateConfirmationState,
+  isLiveVerifiedRateMatch,
   toStage4Currency,
   validateContributionFormInput,
 } from "./stage4UiUtils.js";
@@ -42,6 +53,7 @@ export function GoalContributionModal({
 }: GoalContributionModalProps) {
   const goal = goalItem?.goal ?? null;
   const progress = goalItem?.progress ?? null;
+  const goalId = goal?.id ?? null;
   const goalCurrency = toStage4Currency(goal?.currency, "NGN");
   const isForeignCurrency = goalCurrency !== "NGN";
 
@@ -51,54 +63,63 @@ export function GoalContributionModal({
   const [occurredOn, setOccurredOn] = useState(() => getLocalTodayIsoDate());
   const [note, setNote] = useState("");
   const [recordTransaction, setRecordTransaction] = useState(false);
-  const [confirmFxConversion, setConfirmFxConversion] = useState(false);
-  const [fxRateToNgn, setFxRateToNgn] = useState("");
-  const [fxSource, setFxSource] = useState("");
+  const [fxState, setFxState] = useState<FxRateConfirmationState>(() =>
+    initFxRateConfirmationState(goalCurrency, null)
+  );
   const [loadingRates, setLoadingRates] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submittingLocal, setSubmittingLocal] = useState(false);
 
+  const getVerifiedExchangeRateRef = useRef(getVerifiedExchangeRate);
+  getVerifiedExchangeRateRef.current = getVerifiedExchangeRate;
+  const ensureExchangeRatesRef = useRef(ensureExchangeRates);
+  ensureExchangeRatesRef.current = ensureExchangeRates;
+
   const cachedVerifiedRate = isOpen
     ? getVerifiedExchangeRate(goalCurrency, "NGN")
     : null;
 
+  const isFxConfirmed = doesConfirmedFxSnapshotMatch(
+    fxState.confirmedSnapshot,
+    fxState.fxRateToNgn,
+    fxState.fxSource,
+    goalCurrency
+  );
+
+  const liveRateMatchesInput = isLiveVerifiedRateMatch(
+    fxState.fxRateToNgn,
+    cachedVerifiedRate
+  );
+
   useEffect(() => {
-    if (!isOpen || !goal) return;
+    if (!isOpen || goalId === null) return;
     setEntryType(initialEntryType);
     setAmount("");
     setOccurredOn(getLocalTodayIsoDate());
     setNote("");
     setRecordTransaction(false);
-    setConfirmFxConversion(false);
     setErrors({});
     setSubmitError(null);
     setSubmittingLocal(false);
 
-    if (goalCurrency !== "NGN") {
-      const rate = getVerifiedExchangeRate(goalCurrency, "NGN");
-      if (rate !== null) {
-        setFxRateToNgn(String(Number(rate.toFixed(6))));
-        setFxSource("exchangerate_api_verified");
-      } else {
-        setFxRateToNgn("");
-        setFxSource("user_confirmed_rate");
-      }
-    } else {
-      setFxRateToNgn("1");
-      setFxSource("identity_ngn");
-    }
-  }, [isOpen, goal, goalCurrency, initialEntryType, getVerifiedExchangeRate]);
+    const initialRate =
+      goalCurrency !== "NGN"
+        ? getVerifiedExchangeRateRef.current(goalCurrency, "NGN")
+        : null;
+    setFxState(initFxRateConfirmationState(goalCurrency, initialRate));
+  }, [isOpen, goalId, goalCurrency, initialEntryType]);
 
   useEffect(() => {
     if (!isOpen || !isForeignCurrency || !recordTransaction) return;
-    if (cachedVerifiedRate !== null) {
-      setFxRateToNgn((prev) =>
-        prev.trim() === "" ? String(Number(cachedVerifiedRate.toFixed(6))) : prev
-      );
-      setFxSource((prev) =>
-        prev.trim() === "" || prev === "user_confirmed_rate"
-          ? "exchangerate_api_verified"
+    const currentCached = getVerifiedExchangeRateRef.current(
+      goalCurrency,
+      "NGN"
+    );
+    if (currentCached !== null) {
+      setFxState((prev) =>
+        prev.fxRateToNgn.trim() === ""
+          ? applyFxRateRetryResult(prev, goalCurrency, currentCached)
           : prev
       );
       return;
@@ -106,13 +127,17 @@ export function GoalContributionModal({
 
     let cancelled = false;
     setLoadingRates(true);
-    void ensureExchangeRates([goalCurrency])
+    void ensureExchangeRatesRef
+      .current([goalCurrency])
       .then(() => {
         if (cancelled) return;
-        const fetched = getVerifiedExchangeRate(goalCurrency, "NGN");
+        const fetched = getVerifiedExchangeRateRef.current(goalCurrency, "NGN");
         if (fetched !== null) {
-          setFxRateToNgn(String(Number(fetched.toFixed(6))));
-          setFxSource("exchangerate_api_verified");
+          setFxState((prev) =>
+            prev.fxRateToNgn.trim() === ""
+              ? applyFxRateRetryResult(prev, goalCurrency, fetched)
+              : prev
+          );
         }
       })
       .finally(() => {
@@ -124,15 +149,7 @@ export function GoalContributionModal({
     return () => {
       cancelled = true;
     };
-  }, [
-    isOpen,
-    isForeignCurrency,
-    recordTransaction,
-    goalCurrency,
-    cachedVerifiedRate,
-    ensureExchangeRates,
-    getVerifiedExchangeRate,
-  ]);
+  }, [isOpen, isForeignCurrency, recordTransaction, goalCurrency]);
 
   const busy = isSubmitting || submittingLocal;
 
@@ -158,14 +175,14 @@ export function GoalContributionModal({
         return null;
       }
     }
-    const rate = Number(fxRateToNgn);
+    const rate = Number(fxState.fxRateToNgn);
     if (!Number.isFinite(rate) || rate <= 0) return null;
     try {
       return computeRoundedNgnEquivalent(amt, rate);
     } catch {
       return null;
     }
-  }, [recordTransaction, amount, goalCurrency, fxRateToNgn]);
+  }, [recordTransaction, amount, goalCurrency, fxState.fxRateToNgn]);
 
   if (!isOpen || !goal || !progress) {
     return null;
@@ -177,12 +194,16 @@ export function GoalContributionModal({
     if (!isForeignCurrency) return;
     setLoadingRates(true);
     try {
-      await ensureExchangeRates([goalCurrency]);
-      const rate = getVerifiedExchangeRate(goalCurrency, "NGN");
+      await ensureExchangeRatesRef.current([goalCurrency]);
+      const rate = getVerifiedExchangeRateRef.current(goalCurrency, "NGN");
+      setFxState((prev) => applyFxRateRetryResult(prev, goalCurrency, rate));
       if (rate !== null) {
-        setFxRateToNgn(String(Number(rate.toFixed(6))));
-        setFxSource("exchangerate_api_verified");
-        setErrors((prev) => ({ ...prev, fxRateToNgn: "" }));
+        setErrors((prev) => ({
+          ...prev,
+          fxRateToNgn: "",
+          fxSource: "",
+          confirmFxConversion: "",
+        }));
       }
     } finally {
       setLoadingRates(false);
@@ -200,14 +221,16 @@ export function GoalContributionModal({
         occurredOn,
         note,
         recordTransaction,
-        confirmFxConversion,
-        fxRateToNgn,
-        fxSource,
+        confirmFxConversion: isFxConfirmed,
+        fxRateToNgn: fxState.fxRateToNgn,
+        fxSource: fxState.fxSource,
+        confirmedFxSnapshot: fxState.confirmedSnapshot,
       },
       {
         goalCurrency,
         goalStatus: goal.status,
         currentBalance,
+        verifiedLiveRate: cachedVerifiedRate,
       }
     );
 
@@ -225,6 +248,9 @@ export function GoalContributionModal({
       onClose();
     } catch (err) {
       if (err instanceof ApiError && err.errorCode === "fx_confirmation_required") {
+        setFxState((prev) =>
+          applyFxConfirmationToggle(prev, false, goalCurrency)
+        );
         setErrors((prev) => ({
           ...prev,
           confirmFxConversion: err.message,
@@ -445,8 +471,8 @@ export function GoalContributionModal({
                 onChange={(e) => {
                   const checked = e.target.checked;
                   setRecordTransaction(checked);
+                  setFxState((prev) => applyRecordTransactionToggle(prev, checked));
                   if (!checked) {
-                    setConfirmFxConversion(false);
                     setErrors((prev) => ({
                       ...prev,
                       fxRateToNgn: "",
@@ -516,15 +542,18 @@ export function GoalContributionModal({
                       type="number"
                       step="0.0001"
                       min="0.0001"
-                      value={fxRateToNgn}
+                      value={fxState.fxRateToNgn}
                       onChange={(e) => {
-                        setFxRateToNgn(e.target.value);
-                        if (fxSource === "exchangerate_api_verified") {
-                          setFxSource("user_confirmed_rate");
-                        }
-                        if (errors.fxRateToNgn) {
-                          setErrors((prev) => ({ ...prev, fxRateToNgn: "" }));
-                        }
+                        const nextRate = e.target.value;
+                        setFxState((prev) =>
+                          applyFxRateEdit(prev, nextRate, cachedVerifiedRate)
+                        );
+                        setErrors((prev) => ({
+                          ...prev,
+                          fxRateToNgn: "",
+                          fxSource: "",
+                          confirmFxConversion: "",
+                        }));
                       }}
                       placeholder="e.g., 1600.00"
                       className="w-full px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-cadence-surface text-xs text-gray-900 dark:text-white tabular-nums focus:outline-none focus:ring-2 focus:ring-cyan-500"
@@ -543,20 +572,37 @@ export function GoalContributionModal({
                     >
                       Rate source <span className="text-rose-500">*</span>
                     </label>
-                    <input
+                    <select
                       id="contrib-fx-source"
-                      type="text"
-                      value={fxSource}
+                      value={fxState.fxSource}
                       onChange={(e) => {
-                        setFxSource(e.target.value);
-                        if (errors.fxSource) {
-                          setErrors((prev) => ({ ...prev, fxSource: "" }));
-                        }
+                        const nextSource = e.target.value;
+                        setFxState((prev) =>
+                          applyFxSourceEdit(prev, nextSource, cachedVerifiedRate)
+                        );
+                        setErrors((prev) => ({
+                          ...prev,
+                          fxSource: "",
+                          confirmFxConversion: "",
+                        }));
                       }}
-                      placeholder="exchangerate_api_verified"
-                      maxLength={100}
                       className="w-full px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-cadence-surface text-xs text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-cyan-500"
-                    />
+                    >
+                      <option
+                        value={FX_SOURCE_API_VERIFIED}
+                        disabled={!liveRateMatchesInput}
+                      >
+                        ExchangeRate-API (verified)
+                      </option>
+                      <option value={FX_SOURCE_USER_CONFIRMED}>
+                        User-confirmed rate
+                      </option>
+                    </select>
+                    {!liveRateMatchesInput && (
+                      <p className="mt-1 text-[11px] text-gray-500 dark:text-gray-400">
+                        API-verified source requires matching the cached live rate.
+                      </p>
+                    )}
                     {errors.fxSource && (
                       <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">
                         {errors.fxSource}
@@ -578,9 +624,12 @@ export function GoalContributionModal({
                   <input
                     id="contrib-confirm-fx"
                     type="checkbox"
-                    checked={confirmFxConversion}
+                    checked={isFxConfirmed}
                     onChange={(e) => {
-                      setConfirmFxConversion(e.target.checked);
+                      const checked = e.target.checked;
+                      setFxState((prev) =>
+                        applyFxConfirmationToggle(prev, checked, goalCurrency)
+                      );
                       if (errors.confirmFxConversion) {
                         setErrors((prev) => ({
                           ...prev,

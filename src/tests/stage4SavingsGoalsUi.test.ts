@@ -10,16 +10,27 @@ import { Stage4Provider } from "../context/Stage4Context.js";
 import { SavingsGoalWithProgress } from "../services/api.js";
 import { GoalsAndBillsPage } from "../components/GoalsAndBillsPage.js";
 import Navbar from "../components/Navbar.js";
+import { GoalContributionModal } from "../components/stage4/GoalContributionModal.js";
 import { SavingsGoalCard } from "../components/stage4/SavingsGoalCard.js";
 import {
+  FX_SOURCE_API_VERIFIED,
+  FX_SOURCE_USER_CONFIRMED,
+  applyFxConfirmationToggle,
+  applyFxRateEdit,
+  applyFxRateRetryResult,
+  applyFxSourceEdit,
+  applyRecordTransactionToggle,
   canDeleteGoalFromCard,
   canMutateGoalContributions,
   canReverseContributionEntry,
   classifyStage4UiCondition,
   computeSavingsGoalsOverviewMetrics,
+  doesConfirmedFxSnapshotMatch,
   filterAndSortSavingsGoals,
   formatGoalDate,
   formatGoalMoney,
+  initFxRateConfirmationState,
+  isLiveVerifiedRateMatch,
   validateContributionFormInput,
   validateGoalFormInput,
 } from "../components/stage4/stage4UiUtils.js";
@@ -447,6 +458,303 @@ describe("Stage 4 Savings Goals UI utilities", () => {
     assert.equal(foreignCashFlowValid.payload?.fx_rate_to_ngn, 1600.25);
     assert.equal(foreignCashFlowValid.payload?.converted_amount_ngn, 80012.5);
   });
+
+  it("enforces snapshot-bound FX confirmation across edits, source changes, retries, and submission", () => {
+    const baseContext = {
+      goalCurrency: "USD" as const,
+      goalStatus: "active" as const,
+      currentBalance: 500,
+      verifiedLiveRate: 1600,
+    };
+
+    // 1. Foreign-currency cash-flow contribution requires explicit FX confirmation
+    let fxState = initFxRateConfirmationState("USD", 1600);
+    assert.equal(fxState.fxRateToNgn, "1600");
+    assert.equal(fxState.fxSource, FX_SOURCE_API_VERIFIED);
+    assert.equal(fxState.confirmedSnapshot, null);
+
+    const unconfirmedResult = validateContributionFormInput(
+      {
+        entryType: "deposit",
+        amount: "50",
+        occurredOn: "2026-12-08",
+        note: "Unconfirmed foreign cash-flow",
+        recordTransaction: true,
+        confirmFxConversion: doesConfirmedFxSnapshotMatch(
+          fxState.confirmedSnapshot,
+          fxState.fxRateToNgn,
+          fxState.fxSource,
+          "USD"
+        ),
+        fxRateToNgn: fxState.fxRateToNgn,
+        fxSource: fxState.fxSource,
+        confirmedFxSnapshot: fxState.confirmedSnapshot,
+      },
+      baseContext
+    );
+    assert.equal(unconfirmedResult.valid, false);
+    assert.ok(unconfirmedResult.errors.confirmFxConversion);
+
+    // 2. Confirming a rate permits submission with exact rate & source
+    fxState = applyFxConfirmationToggle(fxState, true, "USD");
+    assert.deepEqual(fxState.confirmedSnapshot, {
+      currency: "USD",
+      fxRateToNgn: 1600,
+      fxSource: FX_SOURCE_API_VERIFIED,
+    });
+    assert.equal(
+      doesConfirmedFxSnapshotMatch(
+        fxState.confirmedSnapshot,
+        fxState.fxRateToNgn,
+        fxState.fxSource,
+        "USD"
+      ),
+      true
+    );
+
+    const confirmedSubmit = validateContributionFormInput(
+      {
+        entryType: "deposit",
+        amount: "50",
+        occurredOn: "2026-12-08",
+        note: "Confirmed USD cash-flow",
+        recordTransaction: true,
+        confirmFxConversion: true,
+        fxRateToNgn: fxState.fxRateToNgn,
+        fxSource: fxState.fxSource,
+        confirmedFxSnapshot: fxState.confirmedSnapshot,
+      },
+      baseContext
+    );
+    assert.equal(confirmedSubmit.valid, true);
+    assert.equal(confirmedSubmit.payload?.fx_rate_to_ngn, 1600);
+    assert.equal(confirmedSubmit.payload?.fx_source, FX_SOURCE_API_VERIFIED);
+    assert.equal(confirmedSubmit.payload?.converted_amount_ngn, 80000);
+    assert.equal(confirmedSubmit.payload?.confirm_fx_conversion, true);
+
+    // 3. Editing the rate invalidates confirmation and switches live source to user_confirmed_rate
+    const editedRateState = applyFxRateEdit(fxState, "1700", 1600);
+    assert.equal(editedRateState.fxRateToNgn, "1700");
+    assert.equal(editedRateState.fxSource, FX_SOURCE_USER_CONFIRMED);
+    assert.equal(editedRateState.confirmedSnapshot, null);
+    assert.equal(
+      doesConfirmedFxSnapshotMatch(
+        editedRateState.confirmedSnapshot,
+        editedRateState.fxRateToNgn,
+        editedRateState.fxSource,
+        "USD"
+      ),
+      false
+    );
+
+    // Editing back from 1700 -> 1600 stays invalidated until explicitly re-confirmed
+    const editedBackState = applyFxRateEdit(editedRateState, "1600", 1600);
+    assert.equal(editedBackState.fxRateToNgn, "1600");
+    assert.equal(editedBackState.fxSource, FX_SOURCE_USER_CONFIRMED);
+    assert.equal(editedBackState.confirmedSnapshot, null);
+
+    // Even editing formatting cleanly (1600 -> 1600.00) invalidates confirmation
+    const editedFormatState = applyFxRateEdit(fxState, "1600.00", 1600);
+    assert.equal(editedFormatState.confirmedSnapshot, null);
+
+    // 4. Changing the source invalidates confirmation (and refuses API-verified source for non-live rates)
+    const switchedSourceState = applyFxSourceEdit(
+      fxState,
+      FX_SOURCE_USER_CONFIRMED,
+      1600
+    );
+    assert.equal(switchedSourceState.fxSource, FX_SOURCE_USER_CONFIRMED);
+    assert.equal(switchedSourceState.confirmedSnapshot, null);
+
+    // Attempting to assign exchangerate_api_verified when entered rate doesn't match live rate is blocked
+    const manualRateAttemptApi = applyFxSourceEdit(
+      editedRateState,
+      FX_SOURCE_API_VERIFIED,
+      1600
+    );
+    assert.equal(manualRateAttemptApi.fxSource, FX_SOURCE_USER_CONFIRMED);
+    assert.equal(manualRateAttemptApi.confirmedSnapshot, null);
+    assert.equal(isLiveVerifiedRateMatch("1700", 1600), false);
+
+    // 5. Retrying rates with a changed rate invalidates confirmation
+    const retryChangedRate = applyFxRateRetryResult(fxState, "USD", 1625);
+    assert.equal(retryChangedRate.fxRateToNgn, "1625");
+    assert.equal(retryChangedRate.fxSource, FX_SOURCE_API_VERIFIED);
+    assert.equal(retryChangedRate.confirmedSnapshot, null);
+
+    // 6. Retrying rates with a changed source invalidates confirmation (even if numeric rate matches)
+    let manualSameRateConfirmed = applyFxConfirmationToggle(
+      {
+        fxRateToNgn: "1600",
+        fxSource: FX_SOURCE_USER_CONFIRMED,
+        confirmedSnapshot: null,
+      },
+      true,
+      "USD"
+    );
+    assert.equal(manualSameRateConfirmed.confirmedSnapshot?.fxSource, FX_SOURCE_USER_CONFIRMED);
+    const retryChangedSource = applyFxRateRetryResult(
+      manualSameRateConfirmed,
+      "USD",
+      1600
+    );
+    assert.equal(retryChangedSource.fxRateToNgn, "1600");
+    assert.equal(retryChangedSource.fxSource, FX_SOURCE_API_VERIFIED);
+    assert.equal(retryChangedSource.confirmedSnapshot, null);
+
+    // 7. Retrying rates without changing effective rate or source preserves confirmation
+    const retryIdenticalRate = applyFxRateRetryResult(fxState, "USD", 1600.0);
+    assert.equal(retryIdenticalRate.fxRateToNgn, "1600");
+    assert.equal(retryIdenticalRate.fxSource, FX_SOURCE_API_VERIFIED);
+    assert.deepEqual(retryIdenticalRate.confirmedSnapshot, {
+      currency: "USD",
+      fxRateToNgn: 1600,
+      fxSource: FX_SOURCE_API_VERIFIED,
+    });
+    assert.equal(
+      doesConfirmedFxSnapshotMatch(
+        retryIdenticalRate.confirmedSnapshot,
+        retryIdenticalRate.fxRateToNgn,
+        retryIdenticalRate.fxSource,
+        "USD"
+      ),
+      true
+    );
+
+    // Failed live retry keeps manual confirmed entry intact because neither rate nor source changed
+    const retryFailedOnManual = applyFxRateRetryResult(
+      applyFxConfirmationToggle(editedRateState, true, "USD"),
+      "USD",
+      null
+    );
+    assert.equal(retryFailedOnManual.fxRateToNgn, "1700");
+    assert.equal(retryFailedOnManual.fxSource, FX_SOURCE_USER_CONFIRMED);
+    assert.deepEqual(retryFailedOnManual.confirmedSnapshot, {
+      currency: "USD",
+      fxRateToNgn: 1700,
+      fxSource: FX_SOURCE_USER_CONFIRMED,
+    });
+
+    // Unchecking record_transaction clears FX confirmation snapshot
+    const uncheckedLedger = applyRecordTransactionToggle(fxState, false);
+    assert.equal(uncheckedLedger.confirmedSnapshot, null);
+
+    // 8. Submission cannot use a rate/source pair different from the confirmed pair
+    const staleRateSubmission = validateContributionFormInput(
+      {
+        entryType: "deposit",
+        amount: "50",
+        occurredOn: "2026-12-08",
+        note: "Tampered rate",
+        recordTransaction: true,
+        confirmFxConversion: true,
+        fxRateToNgn: "1700",
+        fxSource: FX_SOURCE_USER_CONFIRMED,
+        confirmedFxSnapshot: fxState.confirmedSnapshot, // confirmed for (1600, api_verified)
+      },
+      baseContext
+    );
+    assert.equal(staleRateSubmission.valid, false);
+    assert.ok(staleRateSubmission.errors.confirmFxConversion);
+
+    const staleSourceSubmission = validateContributionFormInput(
+      {
+        entryType: "deposit",
+        amount: "50",
+        occurredOn: "2026-12-08",
+        note: "Tampered source",
+        recordTransaction: true,
+        confirmFxConversion: true,
+        fxRateToNgn: "1600",
+        fxSource: FX_SOURCE_USER_CONFIRMED,
+        confirmedFxSnapshot: fxState.confirmedSnapshot, // confirmed for (1600, api_verified)
+      },
+      baseContext
+    );
+    assert.equal(staleSourceSubmission.valid, false);
+    assert.ok(staleSourceSubmission.errors.confirmFxConversion);
+
+    const spoofedApiSourceSubmission = validateContributionFormInput(
+      {
+        entryType: "deposit",
+        amount: "50",
+        occurredOn: "2026-12-08",
+        note: "Manual rate claiming API verified",
+        recordTransaction: true,
+        confirmFxConversion: true,
+        fxRateToNgn: "1750",
+        fxSource: FX_SOURCE_API_VERIFIED,
+        confirmedFxSnapshot: {
+          currency: "USD",
+          fxRateToNgn: 1750,
+          fxSource: FX_SOURCE_API_VERIFIED,
+        },
+      },
+      baseContext
+    );
+    assert.equal(spoofedApiSourceSubmission.valid, false);
+    assert.ok(spoofedApiSourceSubmission.errors.fxSource);
+
+    // 9. NGN identity conversion remains functional
+    const ngnCashFlow = validateContributionFormInput(
+      {
+        entryType: "withdrawal",
+        amount: "2500",
+        occurredOn: "2026-12-08",
+        note: "NGN withdrawal to ledger",
+        recordTransaction: true,
+        confirmFxConversion: false,
+        fxRateToNgn: "1",
+        fxSource: "identity_ngn",
+        confirmedFxSnapshot: null,
+      },
+      { goalCurrency: "NGN", goalStatus: "active", currentBalance: 5000 }
+    );
+    assert.equal(ngnCashFlow.valid, true);
+    assert.equal(ngnCashFlow.payload?.fx_rate_to_ngn, 1);
+    assert.equal(ngnCashFlow.payload?.fx_source, "identity_ngn");
+    assert.equal(ngnCashFlow.payload?.converted_amount_ngn, 2500);
+    assert.equal(ngnCashFlow.payload?.confirm_fx_conversion, true);
+
+    // 10. Goal-only contributions remain functional for both NGN and foreign currencies
+    const ngnGoalOnly = validateContributionFormInput(
+      {
+        entryType: "deposit",
+        amount: "1000",
+        occurredOn: "2026-12-08",
+        note: "NGN goal-only",
+        recordTransaction: false,
+        confirmFxConversion: false,
+        fxRateToNgn: "1",
+        fxSource: "identity_ngn",
+        confirmedFxSnapshot: null,
+      },
+      { goalCurrency: "NGN", goalStatus: "active", currentBalance: 0 }
+    );
+    assert.equal(ngnGoalOnly.valid, true);
+    assert.equal(ngnGoalOnly.payload?.record_transaction, false);
+    assert.equal(ngnGoalOnly.payload?.fx_rate_to_ngn, undefined);
+    assert.equal(ngnGoalOnly.payload?.fx_source, undefined);
+
+    const foreignGoalOnlyWithoutConfirm = validateContributionFormInput(
+      {
+        entryType: "deposit",
+        amount: "75",
+        occurredOn: "2026-12-08",
+        note: "USD goal-only",
+        recordTransaction: false,
+        confirmFxConversion: false,
+        fxRateToNgn: "",
+        fxSource: FX_SOURCE_USER_CONFIRMED,
+        confirmedFxSnapshot: null,
+      },
+      baseContext
+    );
+    assert.equal(foreignGoalOnlyWithoutConfirm.valid, true);
+    assert.equal(foreignGoalOnlyWithoutConfirm.payload?.record_transaction, false);
+    assert.equal(foreignGoalOnlyWithoutConfirm.payload?.fx_rate_to_ngn, undefined);
+    assert.equal(foreignGoalOnlyWithoutConfirm.payload?.fx_source, undefined);
+  });
 });
 
 describe("Stage 4 Goals & Bills UI components SSR smoke tests", () => {
@@ -606,5 +914,20 @@ describe("Stage 4 Goals & Bills UI components SSR smoke tests", () => {
     assert.match(appSource, /path="\/budgets"/);
     assert.match(appSource, /path="\/goals-bills"/);
     assert.match(appSource, /<GoalsAndBillsPage\s*\/>/);
+
+    const contributionModalHtml = renderToStaticMarkup(
+      React.createElement(GoalContributionModal, {
+        isOpen: true,
+        goalItem: makeGoalItem({ id: 99, name: "USD Fund", currency: "USD" }),
+        initialEntryType: "deposit",
+        isSubmitting: false,
+        getVerifiedExchangeRate: () => 1600,
+        ensureExchangeRates: async () => {},
+        onClose: () => {},
+        onSubmitContribution: async () => {},
+      })
+    );
+    assert.match(contributionModalHtml, /Contribute to Goal/);
+    assert.match(contributionModalHtml, /contrib-record-tx/);
   });
 });

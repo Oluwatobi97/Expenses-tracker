@@ -461,6 +461,278 @@ export function validateGoalFormInput(
   };
 }
 
+export const FX_SOURCE_API_VERIFIED = "exchangerate_api_verified";
+export const FX_SOURCE_USER_CONFIRMED = "user_confirmed_rate";
+
+export interface ConfirmedFxRateSnapshot {
+  currency: SupportedCurrency;
+  fxRateToNgn: number;
+  fxSource: string;
+}
+
+export interface FxRateConfirmationState {
+  fxRateToNgn: string;
+  fxSource: string;
+  confirmedSnapshot: ConfirmedFxRateSnapshot | null;
+}
+
+export function formatVerifiedLiveRateInput(
+  rate: number | null | undefined
+): string {
+  if (rate === null || rate === undefined || !Number.isFinite(rate) || rate <= 0) {
+    return "";
+  }
+  try {
+    const rounded6 = Number(rate.toFixed(6));
+    if (Number.isFinite(rounded6) && rounded6 > 0) {
+      return String(normalizeFxRate(rounded6));
+    }
+    return String(normalizeFxRate(rate));
+  } catch {
+    return "";
+  }
+}
+
+export function parseNormalizedContributionFxRate(rawRate: string): number | null {
+  const trimmed = rawRate.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const numeric = Number(trimmed);
+  if (!Number.isFinite(numeric) || numeric <= 0 || numeric > MAX_FX_RATE_18_8) {
+    return null;
+  }
+  try {
+    return normalizeFxRate(numeric);
+  } catch {
+    return null;
+  }
+}
+
+export function getNormalizedVerifiedLiveRate(
+  verifiedLiveRate: number | null | undefined
+): number | null {
+  const formatted = formatVerifiedLiveRateInput(verifiedLiveRate);
+  if (!formatted) {
+    return null;
+  }
+  return parseNormalizedContributionFxRate(formatted);
+}
+
+export function isLiveVerifiedRateMatch(
+  rateInput: string,
+  verifiedLiveRate: number | null | undefined
+): boolean {
+  const normalizedLive = getNormalizedVerifiedLiveRate(verifiedLiveRate);
+  if (normalizedLive === null) {
+    return false;
+  }
+  const currentNormalized = parseNormalizedContributionFxRate(rateInput);
+  return currentNormalized !== null && currentNormalized === normalizedLive;
+}
+
+export function createConfirmedFxRateSnapshot(
+  rateInput: string,
+  sourceInput: string,
+  currency: SupportedCurrency
+): ConfirmedFxRateSnapshot | null {
+  if (currency === "NGN") {
+    return {
+      currency: "NGN",
+      fxRateToNgn: 1,
+      fxSource: "identity_ngn",
+    };
+  }
+  const normalizedRate = parseNormalizedContributionFxRate(rateInput);
+  const trimmedSource = sourceInput.trim();
+  if (
+    normalizedRate === null ||
+    !trimmedSource ||
+    trimmedSource === "identity_ngn" ||
+    trimmedSource.length > 100
+  ) {
+    return null;
+  }
+  return {
+    currency,
+    fxRateToNgn: normalizedRate,
+    fxSource: trimmedSource,
+  };
+}
+
+export function doesConfirmedFxSnapshotMatch(
+  snapshot: ConfirmedFxRateSnapshot | null | undefined,
+  rateInput: string,
+  sourceInput: string,
+  currency: SupportedCurrency
+): boolean {
+  if (!snapshot || currency === "NGN" || snapshot.currency !== currency) {
+    return false;
+  }
+  const currentNormalized = parseNormalizedContributionFxRate(rateInput);
+  if (currentNormalized === null) {
+    return false;
+  }
+  const currentSource = sourceInput.trim();
+  if (
+    !currentSource ||
+    currentSource === "identity_ngn" ||
+    currentSource.length > 100
+  ) {
+    return false;
+  }
+  return (
+    snapshot.fxRateToNgn === currentNormalized &&
+    snapshot.fxSource === currentSource
+  );
+}
+
+export function initFxRateConfirmationState(
+  goalCurrency: SupportedCurrency,
+  verifiedLiveRate: number | null
+): FxRateConfirmationState {
+  if (goalCurrency === "NGN") {
+    return {
+      fxRateToNgn: "1",
+      fxSource: "identity_ngn",
+      confirmedSnapshot: null,
+    };
+  }
+  const formattedLive = formatVerifiedLiveRateInput(verifiedLiveRate);
+  if (formattedLive) {
+    return {
+      fxRateToNgn: formattedLive,
+      fxSource: FX_SOURCE_API_VERIFIED,
+      confirmedSnapshot: null,
+    };
+  }
+  return {
+    fxRateToNgn: "",
+    fxSource: FX_SOURCE_USER_CONFIRMED,
+    confirmedSnapshot: null,
+  };
+}
+
+export function applyFxRateEdit(
+  state: FxRateConfirmationState,
+  nextRateInput: string,
+  verifiedLiveRate: number | null
+): FxRateConfirmationState {
+  const matchesLive = isLiveVerifiedRateMatch(nextRateInput, verifiedLiveRate);
+  const nextSource =
+    state.fxSource === FX_SOURCE_API_VERIFIED && !matchesLive
+      ? FX_SOURCE_USER_CONFIRMED
+      : state.fxSource;
+
+  return {
+    fxRateToNgn: nextRateInput,
+    fxSource: nextSource,
+    confirmedSnapshot: null,
+  };
+}
+
+export function applyFxSourceEdit(
+  state: FxRateConfirmationState,
+  nextSourceInput: string,
+  verifiedLiveRate: number | null
+): FxRateConfirmationState {
+  const trimmedNext = nextSourceInput.trim();
+  const nextSource =
+    trimmedNext === FX_SOURCE_API_VERIFIED &&
+    !isLiveVerifiedRateMatch(state.fxRateToNgn, verifiedLiveRate)
+      ? FX_SOURCE_USER_CONFIRMED
+      : nextSourceInput;
+
+  return {
+    fxRateToNgn: state.fxRateToNgn,
+    fxSource: nextSource,
+    confirmedSnapshot: null,
+  };
+}
+
+export function applyFxConfirmationToggle(
+  state: FxRateConfirmationState,
+  checked: boolean,
+  goalCurrency: SupportedCurrency
+): FxRateConfirmationState {
+  if (!checked || goalCurrency === "NGN") {
+    return {
+      ...state,
+      confirmedSnapshot: null,
+    };
+  }
+  return {
+    ...state,
+    confirmedSnapshot: createConfirmedFxRateSnapshot(
+      state.fxRateToNgn,
+      state.fxSource,
+      goalCurrency
+    ),
+  };
+}
+
+export function applyFxRateRetryResult(
+  state: FxRateConfirmationState,
+  goalCurrency: SupportedCurrency,
+  fetchedLiveRate: number | null
+): FxRateConfirmationState {
+  if (goalCurrency === "NGN") {
+    return state;
+  }
+
+  const nextRateInput = formatVerifiedLiveRateInput(fetchedLiveRate);
+  if (!nextRateInput) {
+    if (state.fxSource.trim() === FX_SOURCE_API_VERIFIED) {
+      return {
+        fxRateToNgn: state.fxRateToNgn,
+        fxSource: FX_SOURCE_USER_CONFIRMED,
+        confirmedSnapshot: null,
+      };
+    }
+    return state;
+  }
+
+  const nextNormalized = parseNormalizedContributionFxRate(nextRateInput);
+  const currentNormalized = parseNormalizedContributionFxRate(state.fxRateToNgn);
+  const nextSource = FX_SOURCE_API_VERIFIED;
+  const rateUnchanged =
+    nextNormalized !== null &&
+    currentNormalized !== null &&
+    nextNormalized === currentNormalized;
+  const sourceUnchanged = state.fxSource.trim() === nextSource;
+
+  const preservedSnapshot =
+    rateUnchanged &&
+    sourceUnchanged &&
+    doesConfirmedFxSnapshotMatch(
+      state.confirmedSnapshot,
+      nextRateInput,
+      nextSource,
+      goalCurrency
+    )
+      ? state.confirmedSnapshot
+      : null;
+
+  return {
+    fxRateToNgn: nextRateInput,
+    fxSource: nextSource,
+    confirmedSnapshot: preservedSnapshot,
+  };
+}
+
+export function applyRecordTransactionToggle(
+  state: FxRateConfirmationState,
+  checked: boolean
+): FxRateConfirmationState {
+  if (checked) {
+    return state;
+  }
+  return {
+    ...state,
+    confirmedSnapshot: null,
+  };
+}
+
 export interface ContributionFormDraft {
   entryType: "deposit" | "withdrawal";
   amount: string;
@@ -470,6 +742,7 @@ export interface ContributionFormDraft {
   confirmFxConversion: boolean;
   fxRateToNgn: string;
   fxSource: string;
+  confirmedFxSnapshot?: ConfirmedFxRateSnapshot | null;
 }
 
 export interface ContributionFormValidationResult {
@@ -485,6 +758,7 @@ export function validateContributionFormInput(
     goalCurrency: SupportedCurrency;
     goalStatus: SavingsGoalStatus;
     currentBalance: number;
+    verifiedLiveRate?: number | null;
   }
 ): ContributionFormValidationResult {
   const errors: Record<string, string> = {};
@@ -573,11 +847,31 @@ export function validateContributionFormInput(
       errors.fxSource = "Foreign currency rates cannot use 'identity_ngn'.";
     } else if (trimmedSource.length > 100) {
       errors.fxSource = "Exchange rate source cannot exceed 100 characters.";
+    } else if (
+      context.verifiedLiveRate !== undefined &&
+      trimmedSource === FX_SOURCE_API_VERIFIED &&
+      !isLiveVerifiedRateMatch(draft.fxRateToNgn, context.verifiedLiveRate)
+    ) {
+      errors.fxSource =
+        "Live API source can only be used when the rate matches the verified live exchange rate.";
     }
 
     if (!draft.confirmFxConversion) {
       errors.confirmFxConversion =
         "Confirm the NGN conversion rate before recording this cash-flow transaction.";
+    } else if (draft.confirmedFxSnapshot !== undefined) {
+      if (
+        !draft.confirmedFxSnapshot ||
+        !doesConfirmedFxSnapshotMatch(
+          draft.confirmedFxSnapshot,
+          draft.fxRateToNgn,
+          draft.fxSource,
+          context.goalCurrency
+        )
+      ) {
+        errors.confirmFxConversion =
+          "Exchange rate or source changed since confirmation. Re-confirm the current NGN conversion rate before submitting.";
+      }
     }
   } else if (
     draft.recordTransaction &&
@@ -612,10 +906,17 @@ export function validateContributionFormInput(
       trimmedSource &&
       previewNgnAmount !== null
     ) {
+      const confirmedRate =
+        draft.confirmedFxSnapshot?.fxRateToNgn ?? normalizedRate;
+      const confirmedSource =
+        draft.confirmedFxSnapshot?.fxSource ?? trimmedSource;
       payload.confirm_fx_conversion = true;
-      payload.fx_rate_to_ngn = normalizedRate;
-      payload.fx_source = trimmedSource;
-      payload.converted_amount_ngn = previewNgnAmount;
+      payload.fx_rate_to_ngn = confirmedRate;
+      payload.fx_source = confirmedSource;
+      payload.converted_amount_ngn = computeRoundedNgnEquivalent(
+        normalizedAmount,
+        confirmedRate
+      );
     }
   }
 

@@ -557,3 +557,59 @@ export interface RecurringSettlementResult {
   affects_safe_to_spend: boolean;
   unavailable_reason: RecurrenceSettlementUnavailableReason | null;
 }
+
+export type LoanType = "received" | "given";
+export type LoanStatus = "active" | "settled" | "defaulted" | "cancelled" | "archived";
+
+export interface Loan {
+  id: number;
+  user_id: number;
+  loan_type: LoanType;
+  counterparty_name: string | null;
+  principal_amount: number;
+  currency: SupportedCurrency;
+  interest_rate: number;
+  start_date: string;
+  due_date: string | null;
+  status: LoanStatus;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LoanRepayment {
+  id: number;
+  loan_id: number;
+  user_id: number;
+  amount: number;
+  principal_portion: number;
+  interest_portion: number;
+  currency: SupportedCurrency;
+  occurred_on: string;
+  note: string | null;
+  linked_transaction_id: number | null;
+  linked_tx_type: string | null;
+  is_reversed: boolean;
+  reversed_repayment_id: number | null;
+  reversed_entry_type: string | null;
+  fx_rate_to_ngn: number | null;
+  converted_amount_ngn: number | null;
+  fx_source: string | null;
+  fx_captured_at: string | null;
+  created_at: string;
+}
+
+export interface LoanBalanceResult {
+  principal_amount: number;
+  total_principal_repaid: number;
+  total_interest_paid: number;
+  outstanding_principal: number;
+  is_fully_repaid: boolean;
+  repayment_count: number;
+}
+
+export interface LoanWithBalance {
+  loan: Loan;
+  balance: LoanBalanceResult;
+}
+

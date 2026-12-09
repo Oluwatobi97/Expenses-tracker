@@ -486,7 +486,7 @@ describe("migration runner infrastructure", () => {
 
   const migrationsDir = path.join(process.cwd(), "src", "db", "migrations");
 
-  it("lists migrations in numeric order including 008 through 011", () => {
+  it("lists migrations in numeric order including 008 through 012", () => {
     const files = listMigrationFiles(migrationsDir);
     assert.deepEqual(files, [
       "001_initial_schema.sql",
@@ -500,10 +500,11 @@ describe("migration runner infrastructure", () => {
       "009_create_recurring_and_upcoming_expenses.sql",
       "010_add_reversal_transaction_link.sql",
       "011_harden_reversal_tx_consistency_check.sql",
+      "012_create_loans_and_repayments.sql",
     ]);
   });
 
-  it("baselines 001, 003-005 on verified existing schema, excludes 002, and runs 006 through 011 in order", async () => {
+  it("baselines 001, 003-005 on verified existing schema, excludes 002, and runs 006 through 012 in order", async () => {
     const fake = createFakeMigrationClient({
       existingSchema: {
         hasUsers: true,
@@ -535,13 +536,14 @@ describe("migration runner infrastructure", () => {
       "009_create_recurring_and_upcoming_expenses.sql",
       "010_add_reversal_transaction_link.sql",
       "011_harden_reversal_tx_consistency_check.sql",
+      "012_create_loans_and_repayments.sql",
     ]);
 
     const state = fake.getState();
     assert.equal(state.lockCount, 1);
     assert.equal(state.unlockCount, 1);
-    assert.equal(state.beginCount, 6);
-    assert.equal(state.commitCount, 6);
+    assert.equal(state.beginCount, 7);
+    assert.equal(state.commitCount, 7);
     assert.equal(state.rollbackCount, 0);
     assert.equal(
       state.executedSql.some((s) => s.includes("TYPE BIGINT")),
@@ -580,6 +582,15 @@ describe("migration runner infrastructure", () => {
       computeChecksum(
         fs.readFileSync(
           path.join(migrationsDir, "011_harden_reversal_tx_consistency_check.sql"),
+          "utf8"
+        )
+      )
+    );
+    assert.equal(
+      state.appliedRows.get("012_create_loans_and_repayments.sql"),
+      computeChecksum(
+        fs.readFileSync(
+          path.join(migrationsDir, "012_create_loans_and_repayments.sql"),
           "utf8"
         )
       )

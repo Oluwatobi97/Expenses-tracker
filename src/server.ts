@@ -47,6 +47,7 @@ import {
   validateUserLimitPayload,
 } from "./utils/validation.js";
 import { createStage4Router } from "./routes/stage4Routes.js";
+import { createLoanRouter } from "./routes/loanRoutes.js";
 
 const ADMIN_EMAIL = "victortobi2000@gmail.com";
 
@@ -1377,6 +1378,9 @@ if (process.env.ENABLE_STAGE4_ROUTES !== "false") {
     })
   );
 }
+
+// Stage 5 endpoints: Loans and Debt Management
+app.use("/api/loans", createLoanRouter(pool));
 
 // Admin endpoint to inspect schema & migration status (metadata only, no secrets)
 app.get(

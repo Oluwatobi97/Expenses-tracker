@@ -2,6 +2,8 @@ import { useState } from "react";
 import { CalendarClock, PiggyBank, Repeat } from "lucide-react";
 import { useTransactions } from "../context/TransactionContext.js";
 import { SavingsGoalsSection } from "./stage4/SavingsGoalsSection.js";
+import { UpcomingExpensesSection } from "./stage4/UpcomingExpensesSection.js";
+import { RecurringBillsSection } from "./stage4/RecurringBillsSection.js";
 import {
   GoalsAndBillsTab,
   SUPPORTED_STAGE4_CURRENCIES,
@@ -18,10 +20,16 @@ const PAGE_TABS: ReadonlyArray<{
   { id: "recurring-bills", label: "Recurring Bills", icon: Repeat },
 ];
 
-export function GoalsAndBillsPage() {
+interface GoalsAndBillsPageProps {
+  initialTab?: GoalsAndBillsTab;
+}
+
+export function GoalsAndBillsPage({
+  initialTab = "savings-goals",
+}: GoalsAndBillsPageProps) {
   const { currency, setCurrency } = useTransactions();
   const displayCurrency = toStage4Currency(currency, "NGN");
-  const [activeTab, setActiveTab] = useState<GoalsAndBillsTab>("savings-goals");
+  const [activeTab, setActiveTab] = useState<GoalsAndBillsTab>(initialTab);
 
   return (
     <main className="min-h-screen bg-gray-50 dark:bg-cadence-bg pt-24 pb-16">
@@ -105,28 +113,8 @@ export function GoalsAndBillsPage() {
             role="tabpanel"
             id="panel-upcoming-expenses"
             aria-labelledby="tab-upcoming-expenses"
-            className="bg-white dark:bg-cadence-surface border border-gray-200 dark:border-gray-800 rounded-2xl p-8 sm:p-10 text-center space-y-3"
           >
-            <div className="w-12 h-12 rounded-2xl bg-cyan-50 dark:bg-cyan-950/50 text-cyan-600 dark:text-cyan-400 flex items-center justify-center mx-auto">
-              <CalendarClock className="w-6 h-6" aria-hidden="true" />
-            </div>
-            <h2 className="text-lg font-semibold text-gray-900 dark:text-white">
-              Upcoming Expenses — Coming in Next Checkpoint
-            </h2>
-            <p className="max-w-lg mx-auto text-sm text-gray-600 dark:text-gray-400 leading-relaxed">
-              This section is reserved for scheduled one-off bills, monthly
-              commitments, and settlement tracking. No live upcoming expense
-              records are loaded in this checkpoint.
-            </p>
-            <div>
-              <button
-                type="button"
-                onClick={() => setActiveTab("savings-goals")}
-                className="mt-2 inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-gray-300 dark:border-gray-700 text-xs font-medium text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors"
-              >
-                Return to Savings Goals
-              </button>
-            </div>
+            <UpcomingExpensesSection displayCurrency={displayCurrency} />
           </section>
         )}
 
@@ -135,28 +123,8 @@ export function GoalsAndBillsPage() {
             role="tabpanel"
             id="panel-recurring-bills"
             aria-labelledby="tab-recurring-bills"
-            className="bg-white dark:bg-cadence-surface border border-gray-200 dark:border-gray-800 rounded-2xl p-8 sm:p-10 text-center space-y-3"
           >
-            <div className="w-12 h-12 rounded-2xl bg-cyan-50 dark:bg-cyan-950/50 text-cyan-600 dark:text-cyan-400 flex items-center justify-center mx-auto">
-              <Repeat className="w-6 h-6" aria-hidden="true" />
-            </div>
-            <h2 className="text-lg font-semibold text-gray-900 dark:text-white">
-              Recurring Bills — Coming in Next Checkpoint
-            </h2>
-            <p className="max-w-lg mx-auto text-sm text-gray-600 dark:text-gray-400 leading-relaxed">
-              This section is reserved for recurring billing schedules, pause
-              and resume controls, and automated occurrence tracking. No
-              recurring bill schedules are managed in this checkpoint.
-            </p>
-            <div>
-              <button
-                type="button"
-                onClick={() => setActiveTab("savings-goals")}
-                className="mt-2 inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-gray-300 dark:border-gray-700 text-xs font-medium text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors"
-              >
-                Return to Savings Goals
-              </button>
-            </div>
+            <RecurringBillsSection displayCurrency={displayCurrency} />
           </section>
         )}
       </div>

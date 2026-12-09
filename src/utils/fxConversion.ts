@@ -9,6 +9,27 @@ export const MAX_FX_RATE_18_8 = 9_999_999_999.99999999;
 export const MAX_SCALED_FX_RATE_18_8 = 999_999_999_999_999_999n;
 export const MAX_PG_INT4 = 2_147_483_647;
 
+/**
+ * Strictly parse a PostgreSQL INT4 positive identifier (1..2147483647).
+ * Rejects non-integers, scientific notation, decimals, leading zeros, negatives, zero, and values > MAX_PG_INT4.
+ */
+export function parsePositivePgInt4(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isInteger(raw) && raw >= 1 && raw <= MAX_PG_INT4 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^[1-9]\d*$/.test(trimmed)) {
+      return null;
+    }
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= MAX_PG_INT4
+      ? parsed
+      : null;
+  }
+  return null;
+}
+
 export interface FxConversionConfirmationInput {
   amount: number;
   currency: SupportedCurrency | string;

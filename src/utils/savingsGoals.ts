@@ -17,7 +17,7 @@ import {
 } from "../types/index.js";
 import { CurrencyRateOptions, resolveCurrencyRate } from "./budgetPlan.js";
 import { convertWithRate, fromMinorUnits, toMinorUnits } from "./financial.js";
-import { parsePositivePgInt4 } from "./validation.js";
+import { parsePositivePgInt4 } from "./fxConversion.js";
 
 const CANONICAL_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
 

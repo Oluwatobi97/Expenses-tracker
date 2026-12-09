@@ -1,6 +1,7 @@
 import { BrowserRouter as Router, Routes, Route } from "react-router-dom";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import { TransactionProvider } from "./context/TransactionContext";
+import { Stage4Provider } from "./context/Stage4Context";
 import { ThemeProvider } from "./context/ThemeContext";
 import { Suspense, lazy } from "react";
 import Navbar from "./components/Navbar";
@@ -13,6 +14,7 @@ import { Dashboard } from "./components/Dashboard";
 import { Analytics } from "./components/Analytics";
 import { Transactions } from "./components/Transactions";
 import { MonthlySpendingPlan } from "./components/MonthlySpendingPlan";
+import { GoalsAndBillsPage } from "./components/GoalsAndBillsPage";
 import Settings from "./components/Settings";
 
 import LandingPage from "./components/LandingPage";
@@ -28,7 +30,9 @@ function App() {
       <ThemeProvider>
         <AuthProvider>
           <TransactionProvider>
-            <AppContent />
+            <Stage4Provider>
+              <AppContent />
+            </Stage4Provider>
           </TransactionProvider>
         </AuthProvider>
       </ThemeProvider>
@@ -77,6 +81,14 @@ function AppContent() {
             element={
               <PrivateRoute>
                 <MonthlySpendingPlan />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/goals-bills"
+            element={
+              <PrivateRoute>
+                <GoalsAndBillsPage />
               </PrivateRoute>
             }
           />

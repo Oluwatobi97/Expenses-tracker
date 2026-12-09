@@ -1,5 +1,5 @@
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { Wallet } from "lucide-react";
+import { Target, Wallet } from "lucide-react";
 import { useTheme } from "../context/ThemeContext.js";
 import { useAuth } from "../context/AuthContext.js";
 import { useState, useEffect, ReactNode } from "react";
@@ -74,6 +74,11 @@ export default function Navbar() {
       label: "Spending Plan",
       icon: <Wallet className="w-4 h-4 shrink-0" aria-hidden="true" />,
     },
+    {
+      path: "/goals-bills",
+      label: "Goals & Bills",
+      icon: <Target className="w-4 h-4 shrink-0" aria-hidden="true" />,
+    },
     { path: "/analytics", label: "Analytics" },
     {
       path: "/notifications",
@@ -126,7 +131,7 @@ export default function Navbar() {
                 </span>
               </Link>
             </div>
-            <div className="hidden lg:ml-5 xl:ml-6 lg:flex lg:items-center lg:space-x-4 xl:space-x-6">
+            <div className="hidden lg:ml-4 xl:ml-5 lg:flex lg:items-center lg:space-x-3 xl:space-x-4">
               {navItems.map((item) => (
                 <Link
                   key={item.path}

@@ -321,12 +321,24 @@ export class LoanService {
         throw new Stage4ConflictError("Repayment is already reversed.");
       }
 
-      // If linked transaction exists, delete or handle it
+      let compTxId: number | null = null;
+      let compTxType: string | null = null;
+
       if (repayment.linked_transaction_id) {
-        await client.query(
-          `DELETE FROM transactions WHERE id = $1 AND user_id = $2`,
-          [repayment.linked_transaction_id, userId]
+        const compType = loan.loan_type === "received" ? "income" : "expense";
+        const category = loan.loan_type === "received" ? "Loan Repayment Reversal" : "Loan Repayment Received Reversal";
+        const desc = loan.counterparty_name
+          ? `${category} — ${loan.counterparty_name}`
+          : category;
+
+        const txRes = await client.query(
+          `INSERT INTO transactions (user_id, type, amount, date, description, category)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           RETURNING id`,
+          [userId, compType, repayment.amount, new Date().toISOString().slice(0, 10), desc, category]
         );
+        compTxId = Number(txRes.rows[0].id);
+        compTxType = compType;
       }
 
       const reversalRepayment = await insertLoanRepaymentRow(client, {
@@ -341,6 +353,8 @@ export class LoanService {
         is_reversed: true,
         reversed_repayment_id: repayment.id,
         reversed_entry_type: "reversal",
+        linked_transaction_id: compTxId,
+        linked_tx_type: compTxType,
       });
 
       await markRepaymentReversed(client, repaymentId, reversalRepayment.id);

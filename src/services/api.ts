@@ -3,10 +3,17 @@ import {
   CreateMonthlyBudgetRequest,
   CreateSavingsGoalContributionRequest,
   CreateSavingsGoalRequest,
+  CreateLoanRequest,
+  CreateLoanRepaymentRequest,
+  LoanDetailResponse,
+  CreateLoanRepaymentResponse,
+  LoanListParams,
+  LoanWithBalance,
   MonthlyBudget,
   MonthlyCommitmentsSummary,
   RecurrenceFrequency,
   RecurringExpenseRule,
+  ReverseLoanRepaymentResponse,
   SavingsGoal,
   SavingsGoalContributionLedgerEntry,
   SavingsGoalProgressResult,
@@ -19,6 +26,7 @@ import {
   UpcomingExpenseStatus,
   UpdateMonthlyBudgetRequest,
   UpdateSavingsGoalRequest,
+  UpdateLoanRequest,
   User,
 } from "../types/index.js";
 import { getAuthHeaders } from "../utils/authHeaders.js";
@@ -242,35 +250,44 @@ async function parseErrorResponse(
   fallbackMessage: string
 ): Promise<{ message: string; errorCode?: string }> {
   try {
+    const contentType = response.headers.get("content-type") || "";
     const raw = await response.text();
-    if (!raw || !raw.trim()) {
+    const trimmed = raw.trim();
+    if (!trimmed) {
       return { message: fallbackMessage };
     }
-    try {
-      const parsed = JSON.parse(raw) as {
-        message?: unknown;
-        error?: unknown;
-        error_code?: unknown;
-      };
-      const errorCode =
-        typeof parsed?.error_code === "string" && parsed.error_code.trim()
-          ? parsed.error_code.trim()
-          : undefined;
-      if (typeof parsed?.message === "string" && parsed.message.trim()) {
-        return { message: parsed.message.trim(), errorCode };
-      }
-      if (typeof parsed?.error === "string" && parsed.error.trim()) {
-        return { message: parsed.error.trim(), errorCode };
-      }
-      if (errorCode) {
-        return { message: fallbackMessage, errorCode };
-      }
-    } catch {
-      const trimmed = raw.trim();
-      if (!trimmed.startsWith("<")) {
-        return { message: trimmed };
+    const isJsonContentType = contentType.includes("application/json");
+    const looksLikeJson = trimmed.startsWith("{") || trimmed.startsWith("[");
+
+    if (isJsonContentType || looksLikeJson) {
+      try {
+        const parsed = JSON.parse(trimmed) as {
+          message?: unknown;
+          error?: unknown;
+          error_code?: unknown;
+        };
+        const errorCode =
+          typeof parsed?.error_code === "string" && parsed.error_code.trim()
+            ? parsed.error_code.trim()
+            : undefined;
+        if (typeof parsed?.message === "string" && parsed.message.trim()) {
+          return { message: parsed.message.trim(), errorCode };
+        }
+        if (typeof parsed?.error === "string" && parsed.error.trim()) {
+          return { message: parsed.error.trim(), errorCode };
+        }
+        if (errorCode) {
+          return { message: fallbackMessage, errorCode };
+        }
+      } catch {
+        // Fall through to non-json handling
       }
     }
+
+    if (trimmed.startsWith("<") || contentType.includes("text/html")) {
+      return { message: fallbackMessage };
+    }
+    return { message: trimmed || fallbackMessage };
   } catch {
     // Ignore stream read failures and fall back to default error message
   }
@@ -300,16 +317,33 @@ async function requestJson<T>(
     throw new ApiError(message, response.status, errorCode);
   }
 
+  const contentType = response.headers.get("content-type") || "";
   const raw = await response.text();
-  if (!raw || !raw.trim()) {
+  const trimmed = raw.trim();
+
+  if (!trimmed) {
     throw new ApiError(options.fallbackError, response.status);
   }
 
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    throw new ApiError("Invalid JSON response from server", response.status);
+  const isJsonContentType = contentType.includes("application/json");
+  const looksLikeJson = trimmed.startsWith("{") || trimmed.startsWith("[");
+
+  if (isJsonContentType || looksLikeJson) {
+    try {
+      return JSON.parse(trimmed) as T;
+    } catch {
+      throw new ApiError("Invalid JSON response from server", response.status);
+    }
   }
+
+  if (trimmed.startsWith("<") || contentType.includes("text/html")) {
+    throw new ApiError(
+      `Unexpected HTML response from server (status ${response.status})`,
+      response.status
+    );
+  }
+
+  throw new ApiError(trimmed || options.fallbackError, response.status);
 }
 
 export const api = {
@@ -842,6 +876,105 @@ export const api = {
     );
     if (!data?.rule) {
       throw new ApiError("Invalid recurring rule resume response from server", 500);
+    }
+    return data;
+  },
+
+  // Stage 5: Loans & Debt Management endpoints
+  async getLoans(params?: LoanListParams): Promise<LoanWithBalance[]> {
+    const qs = buildQueryString({
+      loan_type: params?.loan_type,
+      status: params?.status,
+    });
+    const data = await requestJson<{ loans: LoanWithBalance[] }>(
+      `/loans${qs}`,
+      {
+        method: "GET",
+        fallbackError: "Failed to fetch loans",
+      }
+    );
+    return Array.isArray(data?.loans) ? data.loans : [];
+  },
+
+  async createLoan(payload: CreateLoanRequest): Promise<LoanWithBalance> {
+    const data = await requestJson<LoanWithBalance>("/loans", {
+      method: "POST",
+      body: payload,
+      fallbackError: "Failed to create loan",
+    });
+    if (!data?.loan) {
+      throw new ApiError("Invalid loan response from server", 500);
+    }
+    return data;
+  },
+
+  async getLoanDetail(loanId: number): Promise<LoanDetailResponse> {
+    const data = await requestJson<LoanDetailResponse>(
+      `/loans/${encodePathId(loanId)}`,
+      {
+        method: "GET",
+        fallbackError: "Failed to fetch loan detail",
+      }
+    );
+    if (!data?.loan) {
+      throw new ApiError("Invalid loan detail response from server", 500);
+    }
+    return {
+      loan: data.loan,
+      balance: data.balance,
+      repayments: Array.isArray(data.repayments) ? data.repayments : [],
+    };
+  },
+
+  async updateLoan(
+    loanId: number,
+    payload: UpdateLoanRequest
+  ): Promise<LoanWithBalance> {
+    const data = await requestJson<LoanWithBalance>(
+      `/loans/${encodePathId(loanId)}`,
+      {
+        method: "PATCH",
+        body: payload,
+        fallbackError: "Failed to update loan",
+      }
+    );
+    if (!data?.loan) {
+      throw new ApiError("Invalid loan update response from server", 500);
+    }
+    return data;
+  },
+
+  async createRepayment(
+    loanId: number,
+    payload: CreateLoanRepaymentRequest
+  ): Promise<CreateLoanRepaymentResponse> {
+    const data = await requestJson<CreateLoanRepaymentResponse>(
+      `/loans/${encodePathId(loanId)}/repayments`,
+      {
+        method: "POST",
+        body: payload,
+        fallbackError: "Failed to record repayment",
+      }
+    );
+    if (!data?.repayment || !data?.loan) {
+      throw new ApiError("Invalid repayment response from server", 500);
+    }
+    return data;
+  },
+
+  async reverseRepayment(
+    loanId: number,
+    repaymentId: number
+  ): Promise<ReverseLoanRepaymentResponse> {
+    const data = await requestJson<ReverseLoanRepaymentResponse>(
+      `/loans/${encodePathId(loanId)}/repayments/${encodePathId(repaymentId)}/reverse`,
+      {
+        method: "POST",
+        fallbackError: "Failed to reverse repayment",
+      }
+    );
+    if (!data?.reversal || !data?.loan) {
+      throw new ApiError("Invalid repayment reversal response from server", 500);
     }
     return data;
   },

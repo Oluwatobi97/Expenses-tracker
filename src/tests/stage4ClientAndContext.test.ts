@@ -807,7 +807,7 @@ describe("Stage 4D Checkpoint 2 — API client & Stage4Context foundation", () =
             error: "Stage 4 schema not migrated",
             error_code: "stage4_schema_not_ready",
           }),
-          { status: 503 }
+          { status: 503, headers: { "content-type": "application/json" } }
         )) as typeof fetch;
 
       await assert.rejects(
@@ -825,7 +825,7 @@ describe("Stage 4D Checkpoint 2 — API client & Stage4Context foundation", () =
             message: "Explicit FX confirmation is required",
             error_code: "fx_confirmation_required",
           }),
-          { status: 422 }
+          { status: 422, headers: { "content-type": "application/json" } }
         )) as typeof fetch;
 
       await assert.rejects(
@@ -842,7 +842,7 @@ describe("Stage 4D Checkpoint 2 — API client & Stage4Context foundation", () =
             message: "Currency cannot be modified once contributions exist",
             error_code: "currency_immutable",
           }),
-          { status: 409 }
+          { status: 409, headers: { "content-type": "application/json" } }
         )) as typeof fetch;
 
       await assert.rejects(
@@ -853,18 +853,94 @@ describe("Stage 4D Checkpoint 2 — API client & Stage4Context foundation", () =
           err.errorCode === "currency_immutable"
       );
 
+      // 401 Authentication response
       globalThis.fetch = (async () =>
-        new Response("<html><body>Not Found</body></html>", {
-          status: 404,
+        new Response(
+          JSON.stringify({ message: "Authentication token required" }),
+          { status: 401, headers: { "content-type": "application/json" } }
+        )) as typeof fetch;
+
+      await assert.rejects(
+        () => api.getSavingsGoals(),
+        (err: unknown) =>
+          err instanceof ApiError &&
+          err.status === 401 &&
+          err.message === "Authentication token required"
+      );
+
+      // 403 Authorization response
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({ message: "Access denied" }),
+          { status: 403, headers: { "content-type": "application/json" } }
+        )) as typeof fetch;
+
+      await assert.rejects(
+        () => api.getSavingsGoals(),
+        (err: unknown) =>
+          err instanceof ApiError &&
+          err.status === 403 &&
+          err.message === "Access denied"
+      );
+
+      // Plain-text response
+      globalThis.fetch = (async () =>
+        new Response("Service Temporarily Unavailable", {
+          status: 503,
+          headers: { "content-type": "text/plain" },
         })) as typeof fetch;
 
       await assert.rejects(
-        () => api.getUpcomingExpenses(),
+        () => api.getSavingsGoals(),
         (err: unknown) =>
           err instanceof ApiError &&
-          err.status === 404 &&
-          err.errorCode === undefined &&
-          err.message === "Failed to fetch upcoming expenses"
+          err.status === 503 &&
+          err.message === "Service Temporarily Unavailable"
+      );
+
+      // HTML error response
+      globalThis.fetch = (async () =>
+        new Response("<html><body>500 Internal Error</body></html>", {
+          status: 500,
+          headers: { "content-type": "text/html" },
+        })) as typeof fetch;
+
+      await assert.rejects(
+        () => api.getSavingsGoals(),
+        (err: unknown) =>
+          err instanceof ApiError &&
+          err.status === 500 &&
+          err.message === "Failed to fetch savings goals"
+      );
+
+      // HTTP 200 with HTML (SPA fallback)
+      globalThis.fetch = (async () =>
+        new Response("<!DOCTYPE html><html><body>SPA Root</body></html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        })) as typeof fetch;
+
+      await assert.rejects(
+        () => api.getSavingsGoals(),
+        (err: unknown) =>
+          err instanceof ApiError &&
+          err.status === 200 &&
+          err.message.includes("Unexpected HTML response")
+      );
+
+      // Malformed JSON response
+      globalThis.fetch = (async () =>
+        new Response("{ malformed json }", {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch;
+
+      await assert.rejects(
+        () => api.getSavingsGoals(),
+        (err: unknown) =>
+          err instanceof ApiError &&
+          err.status === 200 &&
+          err.message === "Invalid JSON response from server"
       );
     });
   });

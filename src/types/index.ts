@@ -613,3 +613,55 @@ export interface LoanWithBalance {
   balance: LoanBalanceResult;
 }
 
+export interface LoanListParams {
+  loan_type?: LoanType;
+  status?: LoanStatus;
+}
+
+export interface CreateLoanRequest {
+  loan_type: LoanType;
+  counterparty_name?: string | null;
+  principal_amount: number;
+  currency?: SupportedCurrency;
+  interest_rate?: number;
+  start_date?: string;
+  due_date?: string | null;
+  notes?: string | null;
+  record_transaction?: boolean;
+}
+
+export interface UpdateLoanRequest {
+  counterparty_name?: string | null;
+  due_date?: string | null;
+  interest_rate?: number;
+  status?: LoanStatus;
+  notes?: string | null;
+}
+
+export interface CreateLoanRepaymentRequest {
+  amount: number;
+  principal_portion: number;
+  interest_portion: number;
+  occurred_on?: string;
+  note?: string | null;
+  record_transaction?: boolean;
+}
+
+export interface LoanDetailResponse {
+  loan: Loan;
+  balance: LoanBalanceResult;
+  repayments: LoanRepayment[];
+}
+
+export interface CreateLoanRepaymentResponse {
+  repayment: LoanRepayment;
+  loan: Loan;
+  balance: LoanBalanceResult;
+}
+
+export interface ReverseLoanRepaymentResponse {
+  reversal: LoanRepayment;
+  loan: Loan;
+  balance: LoanBalanceResult;
+}
+

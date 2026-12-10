@@ -185,7 +185,7 @@ class MockDbClient {
 class MockDbPool {
   private loans: any[] = [];
   private repayments: any[] = [];
-  private transactions: any[] = [];
+  public transactions: any[] = [];
   private state = { nextLoanId: 1, nextRepaymentId: 1, nextTxId: 1 };
 
   async connect() {
@@ -260,7 +260,7 @@ test("LoanService validates repayments and calculates outstanding balance", asyn
   assert.equal(rep2.loan.status, "settled");
 });
 
-test("LoanService handles repayment reversal correctly", async () => {
+test("LoanService handles repayment reversal correctly with append-only transaction preservation", async () => {
   const pool = new MockDbPool();
   const service = new LoanService(pool);
 
@@ -268,16 +268,29 @@ test("LoanService handles repayment reversal correctly", async () => {
     loan_type: "given",
     counterparty_name: "Borrower",
     principal_amount: 150000,
+    record_transaction: false,
   });
 
   const rep = await service.createRepayment(created.loan.id, 1, {
     amount: 50000,
     principal_portion: 50000,
     interest_portion: 0,
+    record_transaction: true,
   });
 
   assert.equal(rep.balance.outstanding_principal, 100000);
+  assert.equal(pool.transactions.length, 1);
+  const originalTxId = pool.transactions[0].id;
 
   const reversed = await service.reverseRepayment(created.loan.id, rep.repayment.id, 1);
   assert.equal(reversed.balance.outstanding_principal, 150000);
+
+  // Verify original transaction is preserved AND compensating transaction is created
+  assert.equal(pool.transactions.length, 2);
+  const originalTx = pool.transactions.find((t) => t.id === originalTxId);
+  assert.ok(originalTx);
+  const compensatingTx = pool.transactions.find((t) => t.id !== originalTxId);
+  assert.ok(compensatingTx);
+  assert.equal(compensatingTx.type, "expense"); // Loan repayment received was income, so reversal is expense
+  assert.equal(reversed.reversal.linked_transaction_id, compensatingTx.id);
 });
